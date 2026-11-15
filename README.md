@@ -1,0 +1,290 @@
+# PS5 Deal Finder
+
+Scraper multi-sites pour trouver une **PS5 d'occasion sous un budget, jeux inclus**.
+Sources : **Leboncoin**, **Vinted**, **eBay** (API officielle ou scraping).
+
+Testé le 13/11/2026 : Leboncoin (API interne) et Vinted (API `svc-catalogue`) OK.
+eBay HTML est bloqué sur certaines IP → utiliser l'API officielle (gratuite).
+
+---
+
+## 1. Installation
+
+```bash
+cd ps5-deal-finder
+python -m pip install -r requirements.txt
+```
+
+## 2. Lancer
+
+```bash
+# Une passe, 600 € max tout compris, lots avec jeux obligatoires (défaut)
+python ps5_deal_finder.py
+
+# 500 € max, sans exiger de jeux, 2 manettes minimum
+python ps5_deal_finder.py --max-price 500 --no-games --two-controllers
+
+# Surveiller toutes les 5 minutes -> alerte uniquement les nouvelles annonces
+python ps5_deal_finder.py --watch 300
+
+# Seulement Leboncoin + Vinted, sur 2 pages, export JSON + CSV
+python ps5_deal_finder.py --sources leboncoin,vinted --pages 2 --json deals.json
+
+# Voir aussi les annonces déjà vues
+python ps5_deal_finder.py --all
+
+# Dédoublonner + vérifier les liens du CSV existant (sans scraper)
+python ps5_deal_finder.py --verify-only
+
+# Tout revérifier d'un coup (ignore le cache 24 h et la limite par passe : lent)
+python ps5_deal_finder.py --verify-only --verify-all
+
+# Écrire le CSV sans vérifier les liens (rapide)
+python ps5_deal_finder.py --no-verify
+```
+
+## 3. Config
+
+Tout est en haut du fichier `ps5_deal_finder.py`, dans le dictionnaire `CONFIG` :
+
+| Variable | Défaut | Rôle |
+|---|---|---|
+| `budget_max` | `600` | prix **total** max (console + jeux + port) |
+| `min_price` | `180` | prix plancher : en dessous = jeu/accessoire/arnaque |
+| `require_games` | `True` | n'afficher que les lots avec jeux |
+| `min_games` | `1` | nombre de jeux minimum |
+| `require_controller` | `False` | exiger 2 manettes |
+| `require_working` | `True` | virer "en panne / HS / pour pièces" |
+| `min_score` | `0` | 0 = tout, 70 = uniquement les bons plans |
+| `market_floor` | `320` | prix plancher réaliste d'une PS5 nue (détecte les "trop beaux" prix) |
+| `queries` | `ps5`, `playstation 5`… | mots-clés par site |
+| `sources` | tout `True` | activer/désactiver Leboncoin / Vinted / eBay |
+| `lbc_department` | `None` | ex. `"75"`, `"69"` : restreindre à un département |
+| `lbc_owner` | `"all"` | `"private"` = particuliers uniquement |
+| `lbc_pages`, `vinted_pages`, `ebay_pages` | 3 / 2 / 2 | profondeur de recherche |
+| `discord_webhook` | `""` | webhook Discord pour les alertes |
+| `csv_file` | `ps5_deals.csv` | export cumulatif dédoublonné (séparateur `;`, ouvrable dans Excel) |
+| `verify_links` | `True` | vérifier que chaque lien du CSV répond encore |
+| `verify_ttl_hours` | `24` | un lien `ok` n'est revérifié qu'après N heures |
+| `verify_retry_hours` | `3` | un lien `incertain` n'est retenté qu'après N heures ; une source qui refuse la vérification est mise en pause N heures |
+| `verify_dead_retry_minutes` | `30` | un lien `mort` est recontrôlé après N minutes (confirmation) |
+| `verify_confirmations` | `2` | nombre de verdicts `mort` avant de retirer la ligne (`1` = immédiat) |
+| `verify_max` | `200` | liens vérifiés max par passe (`0` = illimité) |
+| `verify_delay` | `(0.8, 2.0)` | pause entre deux vérifications d'une même source (secondes), doublée après chaque refus |
+| `verify_retries` | `2` | nouveaux essais sur un lien refusé (403/429/challenge) avant de mettre la source en pause |
+| `verify_backoff` | `15` | attente avant ces essais : 15 s puis 30 s (ou le `Retry-After` du site) |
+| `state_file` | `seen.json` | mémoire des annonces déjà vues (mode watch) |
+| `session_file` | `session_state.json` | empreinte, cookies et pauses par source (à ne pas partager ; le supprimer repart de zéro) |
+| `proxy` | `""` | proxy optionnel (aussi `--proxy` / `PS5_PROXY`) |
+| `max_retries`, `backoff_base` | 2 / 4 s | essais et attente après un 403/429 |
+| `cooldown_base`, `cooldown_max` | 900 / 21600 s | pause d'une source bloquée |
+
+Les options CLI (`--max-price`, `--no-games`, `--sources`, …) écrasent la config.
+
+### eBay : utiliser l'API officielle (recommandé)
+
+1. Compte développeur gratuit sur <https://developer.ebay.com> → *Create application*
+2. Récupère **Client ID** + **Client Secret**
+3. Puis :
+
+```bash
+# Windows PowerShell
+$env:EBAY_CLIENT_ID="xxxx"; $env:EBAY_CLIENT_SECRET="yyyy"
+# bash
+export EBAY_CLIENT_ID=xxxx EBAY_CLIENT_SECRET=yyyy
+
+python ps5_deal_finder.py
+```
+
+Sans identifiants, le script bascule sur le scraping HTML de `ebay.fr`
+(peut renvoyer 403 selon l'IP).
+
+## 4. Comment les annonces sont filtrées
+
+1. **Doit parler de PS5** (`ps5`, `playstation 5`).
+2. **Doit être une console** : rejet des accessoires (manette, casque PSVR, coque,
+   boîte, SSD, disque dur, volant/pédalier, PS Portal, Xbox/Switch…).
+3. **Doit être une vraie vente** : rejet des annonces "je cherche / cerco / looking for"
+   et des échanges/trocs.
+4. **Doit fonctionner** : rejet de "panne", "HS", "pour pièces", "carte mère à changer"…
+5. **Budget** : `prix + livraison <= budget_max`.
+6. **Jeux** : comptage dans le titre + la description (`"3 jeux"`, noms de jeux connus).
+7. **Score 0–100** : prix vs budget, jeux inclus, 2ᵉ manette, modèle (Slim/Digital/lecteur),
+   port offert. Un prix anormalement bas (< 80 % du prix plancher) est signalé
+   « prix suspect, à vérifier ».
+
+## 5. Sortie
+
+```
+BON     520€     520€    3 slim    leboncoin  PS5 Slim
+     https://www.leboncoin.fr/ad/consoles/3308226270
+     2026-11-13 08:02  Villenave-d'Ornon 33140  |  3 jeux · 2 manettes · slim  |  ~130€/jeu
+```
+
++ `ps5_deals.csv` (cumulatif, dédoublonné, liens vérifiés) + `seen.json` (déduplication watch) + `--json`.
+
+### Le CSV : dédoublonnage et liens vérifiés
+
+Le CSV n'est plus complété « en aveugle » : à chaque passe il est relu, fusionné puis réécrit
+(fichier temporaire + remplacement atomique, donc pas de CSV à moitié écrit ; un verrou passager
+de l'antivirus est réessayé). Il reçoit **toutes** les annonces de la passe, pas seulement celles
+affichées comme nouvelles dans le terminal : les déjà vues y sont rafraîchies.
+
+Colonnes ajoutées : `vendeur` (identifiant du vendeur), `statut`, `motif` (pourquoi ce statut),
+`verifie_le`, `echecs`. `vu_le` est la date de **première** apparition de l'annonce.
+
+- **Dédoublonnage** — deux clés :
+  1. l'**identifiant de l'annonce** (pas l'URL brute) : `leboncoin:3310134487`, `vinted:10816990226`,
+     `ebay:800196929641`. Les paramètres de suivi (`itmmeta`, `_skw`, `utm_*`), la catégorie
+     Leboncoin dans le chemin ou le sous-domaine ne créent plus de doublons ;
+  2. l'**annonce republiée** sous un nouvel identifiant : même source + même titre + même prix et
+     **même vendeur** (ou, pour les anciennes lignes sans vendeur, même ville avec un titre assez
+     précis pour ne pas fusionner deux « ps5 550 € » différents). La ligne existante prend alors
+     le **nouveau lien**, puisque l'ancien est mort.
+
+  Une annonce déjà présente est **rafraîchie** (prix, score, jeux, vendeur) au lieu d'être ajoutée.
+- **Vérification des liens** :
+  1. une annonce renvoyée par une recherche de la passe est en ligne : `ok`, motif
+     `vu en recherche`, sans requête de plus ;
+  2. les autres sont réellement ouvertes, avec l'identité persistée du scraper (empreinte +
+     cookies, dont `datadome`) plutôt qu'une session neuve à chaque lien :
+     - **Leboncoin** : API interne de l'annonce (`api.leboncoin.fr/finder/classified/{id}`, JSON
+       de 5 Ko) : `"status": "active"` = `ok`, `410` ou statut `paused`/`expired`/`deleted` = `mort` ;
+     - **Vinted** : la page est lue jusqu'à l'état de l'annonce (`"is_closed"`, à ~1,5 Mo du début).
+       Une annonce **vendue** répond HTTP 200 avec une page normale : seul cet état le dit
+       (motif `vendu`). `404` = `mort` ; une annonce réservée reste `ok` (motif `réservé`) ;
+     - **eBay** : HTTP + titre + bandeau « annonce terminée ».
+  3. résultat :
+     - `ok` : l'annonce est en ligne ;
+     - `mort` : HTTP **404/410/451**, page « Annonce introuvable », annonce vendue ou retirée,
+       redirection vers l'accueil ;
+     - `incertain` : 5xx ou page illisible → ligne **conservée**, retentée après `verify_retry_hours`.
+
+  Un **refus** (403/429/challenge) ou une **erreur réseau** ne dit rien de l'annonce : la ligne
+  garde son statut précédent. Sur un refus, on attend (15 s, 30 s ou `Retry-After`) puis on
+  réessaie (`verify_retries`) avec une nouvelle identité, sauf pour un simple 429. Si la source
+  refuse encore, sa vérification est mise en **pause** `verify_retry_hours` (3 h). Après 3 erreurs
+  réseau d'affilée, la source est laissée de côté pour la passe. Vinted renvoie aussi une
+  redirection `/session-refresh` quand son cookie de session expire : ce n'est pas une annonce
+  morte, le lien est rejoué sans cookies.
+
+  Un lien vu `mort` n'est retiré qu'après **deux verdicts concordants** (`verify_confirmations`,
+  colonne `echecs`), espacés de `verify_dead_retry_minutes` (30 min). Une annonce retirée à tort
+  qui réapparaît dans une recherche est de toute façon remise dans le CSV.
+  `--verify-all` ignore les délais et les pauses, et vérifie tout de suite.
+
+  Les colonnes `statut` / `verifie_le` servent de cache : `verify_max` liens sont vérifiés par
+  passe (200 par défaut, en alternant les sources), les suivants au prochain lancement, et un
+  lien `ok` n'est revérifié qu'au bout de `verify_ttl_hours` (24 h). **Ctrl+C** pendant la
+  vérification enregistre ce qui a déjà été vérifié.
+
+Exemple de sortie :
+
+```
+  Vérification de 30 lien(s) (30 cette passe, 161 à la suivante)…
+     [mort] PS5 Pro — HTTP 404
+     [mort] PlayStation 5 — vendu
+     vinted : HTTP 429 (accès refusé) -> pause 17s puis nouvel essai (1/2)
+  Liens : 75 en ligne d'après la recherche · vérifiés : 5 ok, 25 mort(s) · 161 à la passe suivante
+  CSV ps5_deals.csv : 749 ligne(s) — +68 nouvelle(s), 7 mise(s) à jour, 18 lien(s) mort(s) retiré(s), 108 mort(s) à confirmer
+  Statuts : 282 ok, 108 mort, 198 incertain, 161 non vérifié
+```
+
+> eBay renvoie souvent **403** ou une page « Nous sommes désolés » aux requêtes HTTP depuis une
+> IP datacenter : sa vérification est alors mise en pause et ses liens restent inchangés, plutôt
+> que d'être supprimés à tort. `--verify-only --verify-max 0` traite tout le fichier d'un coup ;
+> relancé après `verify_dead_retry_minutes`, il retire les liens confirmés morts.
+
+
+---
+
+## 6. Repos existants (si tu préfères du clé-en-main)
+
+### Leboncoin
+
+| Repo | ★ | Dernier commit | Notes |
+|---|---|---|---|
+| [etienne-hd/lbc](https://github.com/etienne-hd/lbc) | 226 | 2026-11 | **Le plus maintenu.** Client non officiel de l'API interne, `curl_cffi` + rotation d'empreinte navigateur, gère DataDome. `pip install lbc` |
+| [etienne-hd/lbc-finder](https://github.com/etienne-hd/lbc-finder) | 147 | 2026-11 | Alertes sur les nouvelles annonces LBC, basé sur `lbc`. Le plus proche de ton besoin "watch". |
+| [ScrapeOps/scrapeops-scrapers](https://github.com/ScrapeOps/scrapeops-scrapers) (dossier `leboncoin`) | 5 | 2025-03 | Exemple `requests` + BeautifulSoup avec proxy ScrapeOps (payant). |
+| [nultinator/leboncoin-requests-scraper](https://github.com/nultinator/leboncoin-requests-scraper) | 1 | 2024-09 | PoC minimal via proxy. À lire, pas à utiliser tel quel. |
+| [eadehekeedyxv7/leboncoin-search-scraper](https://github.com/eadehekeedyxv7/leboncoin-search-scraper) | 0 | 2025-12 | Scraper basique, peu maintenu. |
+| [AndreMiras/lbcscraper](https://github.com/AndreMiras/lbcscraper) | 6 | archivé | Historique (2024). Ne fonctionne plus. |
+
+### eBay
+
+| Repo | ★ | Dernier commit | Notes |
+|---|---|---|---|
+| [scrapfly/scrapfly-scrapers](https://github.com/scrapfly/scrapfly-scrapers) (`ebay-scraper`) | 1129 | 2026-11 | Le plus sérieux : pages produit + recherche, tests nightly. Nécessite une clé ScrapFly (payant). |
+| [oxylabs/ebay-scraper](https://github.com/oxylabs/ebay-scraper) | 557 | 2025-08 | Java, passe par l'API Oxylabs (payant), très fiable. |
+| [Simple-Python-Scrapy-Scrapers/ebay-scrapy-scraper](https://github.com/Simple-Python-Scrapy-Scrapers/ebay-scrapy-scraper) | 29 | 2025-07 | Scrapy, multi-pays, export CSV/JSON. Bon point de départ gratuit. |
+| API officielle [Browse API](https://developer.ebay.com/api-docs/buy/browse/overview) | — | — | Gratuite, 5 000 appels/jour. **La meilleure option** (utilisée par ce script). |
+
+### Vinted
+
+| Repo | ★ | Dernier commit | Notes |
+|---|---|---|---|
+| [Giglium/vinted_scraper](https://github.com/Giglium/vinted_scraper) | 107 | 2026-11 | **Le plus maintenu** : sync + async, gestion auto des cookies `access_token_web`, réponses typées. `pip install vinted-scraper` |
+| [vlymar1/vinted-api-kit](https://github.com/vlymar1/vinted-api-kit) | 24 | 2026-10 | Client async léger, pagination, proxy. |
+| [Pawikoski/vinted-api-wrapper](https://github.com/Pawikoski/vinted-api-wrapper) | — | — | Wrapper simple, correct. |
+
+### Autres pays / autres sites
+
+| Repo | ★ | Notes |
+|---|---|---|
+| [DanielWTE/ebay-kleinanzeigen-api](https://github.com/DanielWTE/ebay-kleinanzeigen-api) | 260 | Kleinanzeigen (Allemagne), actif. |
+| [arthur-c/mcp-leboncoin](https://glama.ai/mcp/servers/arthur-c/mcp-leboncoin) | — | Serveur MCP Leboncoin basé sur `lbc` (si tu veux piloter depuis un LLM). |
+
+Sites sans repo public fiable mais intéressants à la main :
+**Rakuten** (occasion), **Back Market**, **Micromania occasion**, **Easy Cash**,
+**Cash Express**, **Amazon Warehouse**, **Dealabs** (pour les promos du neuf).
+
+---
+
+## 7. Anti-fingerprint : ce que ça fait vraiment
+
+Le script utilise **`curl_cffi`** avec les alias de profils maintenus par la lib
+(`chrome`, `edge`, `safari`, `firefox`, `chrome_android`, `safari_ios`). Concrètement :
+
+| Couche | Géré ? | Détail |
+|---|---|---|
+| TLS ClientHello (JA3/JA4) | ✅ | reproduction des cipher suites / extensions / ordre ALPN du navigateur |
+| HTTP/2 (fingerprint Akamai) | ✅ | réglages SETTINGS, ordre des pseudo-headers, priorités |
+| Ordre et casse des headers | ✅ | fournis par le profil |
+| Client Hints (`sec-ch-ua*`) | ✅ | cohérents avec le profil — **plus de UA « Chrome/131 » avec des hints « 152 »** |
+| Identité stable | ✅ | profil + cookies (dont `datadome`) + device id Leboncoin persistés dans `session_state.json` et réutilisés d'une passe à l'autre |
+| Rotation d'empreinte | ✅ | uniquement après un refus : nouveau profil + cookies vidés + nouveau device id (`max_retries` = 2) |
+| Backoff | ✅ | `Retry-After` respecté, sinon 4 s / 8 s + aléa avant chaque nouvel essai |
+| Détection de challenge | ✅ | page captcha DataDome / « Pardon Our Interruption » eBay reconnue même en HTTP 200 |
+| Pause après blocage | ✅ | source mise en pause 15 min, doublée à chaque blocage consécutif (max 6 h) ; `--ignore-cooldown` pour forcer |
+| Rythme | ✅ | pauses aléatoires + pause longue occasionnelle, ordre des sources et des mots-clés mélangé, `--watch` à ±20 % |
+| Proxy | ✅ | `--proxy http://user:pass@hote:port` ou variable `PS5_PROXY` |
+| Cookies de session | ✅ | Vinted : `access_token_web` + `anon_id` + CSRF récupérés sur la page d'accueil (seulement si absents) |
+| IP / réputation ASN | ❌ | hors scope : c'est le facteur n°1 de DataDome (d'où le 403 en VPS) |
+| JS challenge / captcha | ❌ | curl_cffi n'exécute pas de JavaScript → pas de résolution DataDome |
+| Canvas / WebGL / audio / fonts / timezone | ➖ | sans objet : il n'y a pas de navigateur, donc pas d'empreinte à manipuler |
+
+Autrement dit : c'est le **standard moderne pour du scraping HTTP** (le niveau qui compte
+réellement pour Cloudflare/DataDome), mais ce n'est **pas** du navigateur furtif.
+Si un jour un captcha tombe, la rotation de profils ne le résoudra pas : il faut une
+IP résidentielle, un solveur, ou un vrai navigateur (Playwright + `patchright`/`camoufox`,
+ou un service type Scrapfly/Oxylabs).
+
+Cas particulier Leboncoin : l'API attend le User-Agent de l'app mobile
+(`LBC;Android;...`), donc on combine un profil TLS mobile avec ce UA. C'est exactement
+ce que fait la lib [`lbc`](https://github.com/etienne-hd/lbc) (226★), qui reste la
+référence. Le TLS d'okhttp n'étant pas reproductible, la cohérence n'est pas parfaite —
+mais c'est l'UA + l'IP + les cookies que DataDome score ici.
+
+## 8. Limites & légal
+
+- **Leboncoin** : API non officielle protégée par **DataDome**. Depuis une IP résidentielle
+  ça passe ; depuis un VPS/datacenter → 403. Dans ce cas : `--sources vinted,ebay`,
+  attends un peu, ou passe par un proxy résidentiel.
+- **Vinted** : nécessite le cookie de session (`access_token_web`) récupéré automatiquement
+  sur la page d'accueil ; usage modéré sinon challenge.
+- **eBay** : le HTML est de plus en plus bloqué → API officielle recommandée.
+- Le script temporise entre les requêtes (1–2,5 s par défaut). **Ne baisse pas
+  `request_delay`** et ne lance pas 50 requêtes/minute : c'est le meilleur moyen de te faire
+  bloquer (et c'est contraire aux CGU).
+- Usage **personnel** uniquement. Ne republie pas les annonces ni les données des vendeurs.
