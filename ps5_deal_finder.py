@@ -26,7 +26,9 @@ Le CSV (`ps5_deals.csv`) est mis à jour en place à chaque passe :
     annonce republiée (même vendeur/ville + titre + prix) remplace l'ancienne ligne ;
   - liens vérifiés : une annonce renvoyée par la recherche est en ligne ; les autres
     sont ouvertes (API Leboncoin, page Vinted lue jusqu'à l'état « vendu », page eBay)
-    et celles confirmées mortes ou vendues sont retirées du fichier.
+    et sont retirées du fichier : les annonces vendues ou supprimées (dès le 1er verdict
+    quand il est sans appel), celles dont le prix dépasse maintenant le budget, et celles
+    qu'on ne peut plus confirmer en ligne depuis `stale_days` jours.
 
 Avertissement : scraping = respecter les CGU de chaque site, rester à faible
 débit (le script temporise entre les requêtes) et n'utiliser les données que
@@ -38,6 +40,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import os
 import random
 import re
@@ -46,7 +49,7 @@ import sys
 import time
 import unicodedata
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import unquote
@@ -77,6 +80,16 @@ CONFIG: dict[str, Any] = {
         "ebay":      ["ps5 console", "ps5 lot jeux", "playstation 5"],
     },
 
+    # ---------- Localisation ----------
+    # Ville ou code postal autour duquel chercher : "Bordeaux", "33000", "Lyon 69003"...
+    # "" = toute la France. S'applique à Leboncoin (remise en main propre possible) ;
+    # Vinted et eBay restent nationaux (envoi postal, pas de filtre de zone fiable).
+    # Les coordonnées de la ville sont demandées une seule fois à geo.api.gouv.fr (API
+    # publique de l'État, sans clé), puis gardées dans session_state.json.
+    "location": "",
+    "radius_km": 30,            # rayon autour de `location`, en km
+    "location_coords": None,    # optionnel : (44.86, -0.58) = lat, lng ; évite la requête à geo.api.gouv.fr
+
     # ---------- Sources ----------
     "sources": {
         "leboncoin": True,
@@ -86,7 +99,7 @@ CONFIG: dict[str, Any] = {
 
     # ---------- Leboncoin ----------
     "lbc_categories": ["43"],   # 43 = Electronique > Consoles, 84 = Jeux video, "0" = toutes
-    "lbc_department": None,     # ex: "75", "69", "33" ... None = toute la France
+    "lbc_department": None,     # ex: "75", "69", "33" ... None = toute la France (ignoré si `location` est renseignée)
     "lbc_owner": "all",         # "all" | "private" (particuliers) | "pro"
     "lbc_pages": 3,             # pages de 35 annonces par recherche
     "lbc_sort": "time",         # "time" (plus récent, recommande) | "price" (moins cher)
@@ -131,9 +144,14 @@ CONFIG: dict[str, Any] = {
     # ---------- CSV : dédoublonnage + vérification des liens ----------
     "verify_links": True,         # vérifier que chaque lien du CSV répond encore
     "verify_ttl_hours": 24,       # un lien "ok" n'est revérifié qu'après N heures
+    # ... sauf pour ces sources, où une bonne affaire part en quelques heures
+    "verify_ttl_hours_by_source": {"leboncoin": 6, "vinted": 6},
     "verify_retry_hours": 3,      # lien "incertain" retenté / source qui refuse la vérif mise en pause : N heures
     "verify_dead_retry_minutes": 30,  # un lien "mort" est recontrôlé après N minutes
-    "verify_confirmations": 2,    # nombre de verdicts "mort" avant de retirer la ligne
+    # nombre de verdicts "mort" avant de retirer la ligne ; un verdict sans appel
+    # (Leboncoin 410, annonce Vinted vendue ou 404) la retire dès le 1er
+    "verify_confirmations": 2,
+    "stale_days": 7,              # ligne incertaine/morte plus vue en ligne depuis N jours -> retirée (0 = jamais)
     "verify_max": 200,            # liens vérifiés max par passe (0 = illimité)
     "verify_delay": (0.8, 2.0),   # pause entre deux vérifications d'une même source (secondes)
     "verify_retries": 2,          # nouveaux essais sur un lien refusé (403/429) avant de laisser la source
@@ -289,6 +307,74 @@ class SourceError(Exception):
     def __init__(self, msg: str, blocked: bool = False):
         super().__init__(msg)
         self.blocked = blocked
+
+
+class RunLock:
+    """Une seule instance à la fois sur les mêmes fichiers (CSV, seen.json, session).
+
+    Deux passes en parallèle vérifient les mêmes liens (débit doublé -> blocage) et
+    la dernière qui écrit le CSV efface le travail de l'autre. Le verrou est posé par
+    le système (msvcrt / fcntl) : il disparaît avec le processus, même après un
+    crash ou un kill, donc jamais de verrou orphelin à supprimer à la main.
+    """
+
+    # Sous Windows le verrou est obligatoire (les autres processus ne peuvent plus lire
+    # l'octet verrouillé) : on verrouille un octet loin après le PID écrit au début.
+    _OFFSET = 4096
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.fh: Any = None
+
+    def acquire(self) -> bool:
+        if self.fh is not None:
+            return True
+        try:
+            fh = open(self.path, "a+b")  # crée le fichier sans l'effacer
+        except OSError:
+            return True  # dossier en lecture seule... : on ne bloque pas le script pour ça
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(fh.fileno(), self._OFFSET, os.SEEK_SET)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            return False
+        try:
+            fh.truncate(0)
+            fh.write(f"{os.getpid()}\n".encode())
+            fh.flush()
+        except OSError:
+            pass
+        self.fh = fh
+        return True
+
+    def release(self) -> None:
+        if self.fh is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(self.fh.fileno(), self._OFFSET, os.SEEK_SET)
+                msvcrt.locking(self.fh.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        self.fh.close()  # le fichier reste : le supprimer ouvrirait une course entre instances
+        self.fh = None
+
+    def holder(self) -> str:
+        try:
+            pid = self.path.read_text(encoding="ascii", errors="replace").strip()
+        except OSError:
+            pid = ""
+        return f"PID {pid}" if pid.isdigit() else "PID inconnu"
 
 
 def replace_file(tmp: Path, dest: Path, tries: int = 5) -> None:
@@ -544,6 +630,89 @@ def polite_sleep(lo: float | None = None, hi: float | None = None) -> None:
 
 
 # =============================================================================
+#  Localisation (centre + rayon de recherche)
+# =============================================================================
+GEO_API = "https://geo.api.gouv.fr/communes"  # découpage administratif, API publique sans clé
+
+
+class LocationError(Exception):
+    """`location` / `location_coords` inutilisable : mieux vaut s'arrêter que chercher
+    en silence dans toute la France."""
+
+
+def distance_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    """Distance à vol d'oiseau (formule de haversine)."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    a = (math.sin((p2 - p1) / 2) ** 2
+         + math.cos(p1) * math.cos(p2) * math.sin(math.radians(lng2 - lng1) / 2) ** 2)
+    return 6371.0 * 2 * math.asin(math.sqrt(min(1.0, a)))
+
+
+def resolve_location(cfg: dict[str, Any], store: StateStore) -> dict[str, Any] | None:
+    """Centre de recherche `{"label", "city", "lat", "lng"}`, ou None = toute la France.
+
+    `location_coords` est pris tel quel. Sinon `location` ("Bordeaux", "33000",
+    "Lyon 69003") est géocodé une fois via geo.api.gouv.fr (centre de la commune ;
+    pour un code postal partagé, la commune la plus peuplée ou celle nommée), puis
+    gardé dans session_state.json : les passes suivantes ne refont pas la requête.
+    """
+    query = re.sub(r"\s+", " ", str(cfg.get("location") or "")).strip()
+    coords = cfg.get("location_coords")
+    if coords:
+        try:
+            lat, lng = (float(x) for x in coords)
+        except (TypeError, ValueError):
+            raise LocationError(f"location_coords invalide : {coords!r} (attendu : (lat, lng))") from None
+        if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+            raise LocationError(f"location_coords hors limites : {coords!r} (attendu : (lat, lng))")
+        return {"label": query or f"{lat:.4f}, {lng:.4f}", "city": query, "lat": lat, "lng": lng}
+    if not query:
+        return None
+
+    cached = store.data.get("geo")
+    if isinstance(cached, dict) and cached.get("query") == query and cached.get("lat") is not None:
+        return cached
+
+    zipcode = re.search(r"\b\d{5}\b", query)
+    name = re.sub(r"\b\d{5}\b", " ", query).strip(" ,-")
+    params: dict[str, Any] = {"fields": "nom,centre,codeDepartement,population", "format": "json"}
+    if zipcode:
+        params["codePostal"] = zipcode.group(0)
+    else:
+        params.update(nom=name, boost="population", limit=5)
+    http = _requests or _curl_requests
+    try:
+        r = http.get(GEO_API, params=params, timeout=cfg["timeout"])
+        found = r.json() if r.status_code == 200 else []
+    except Exception as e:
+        raise LocationError(
+            f"coordonnées de « {query} » introuvables ({e.__class__.__name__}) : réessaie, ou"
+            " renseigne location_coords = (lat, lng)"
+        ) from None
+    communes = [
+        c for c in (found if isinstance(found, list) else [])
+        if isinstance(c, dict) and len((c.get("centre") or {}).get("coordinates") or []) == 2
+    ]
+    if zipcode and name:  # "Lyon 69003", "33140 Cadaujac" : la commune nommée parmi celles du code postal
+        wanted = norm(name)
+        communes = [c for c in communes if wanted in norm(c.get("nom") or "")] or communes
+    if not communes:
+        raise LocationError(f"« {query} » ne correspond à aucune commune : vérifie la ville ou le code postal")
+    pick = max(communes, key=lambda c: c.get("population") or 0) if zipcode else communes[0]
+    lng, lat = (float(x) for x in pick["centre"]["coordinates"])  # GeoJSON : [lng, lat]
+    geo = {
+        "query": query,
+        "label": f"{pick.get('nom')} ({pick.get('codeDepartement') or '?'})",
+        "city": pick.get("nom") or "",
+        "lat": lat,
+        "lng": lng,
+    }
+    store.data["geo"] = geo
+    store.save()
+    return geo
+
+
+# =============================================================================
 #  Modèle
 # =============================================================================
 @dataclass
@@ -563,6 +732,7 @@ class Deal:
     reasons: list[str] = field(default_factory=list)
     found_at: str = ""
     seller: str = ""  # identifiant du vendeur : repère une annonce republiée sous un nouvel id
+    distance_km: float | None = None  # distance au centre `location` (Leboncoin), None = inconnue
 
     @property
     def total(self) -> float:
@@ -758,6 +928,21 @@ def _lbc_headers(cfg: dict[str, Any], store: StateStore) -> dict[str, str]:
     }
 
 
+def _lbc_price(ad: dict[str, Any]) -> float:
+    """Prix d'une annonce Leboncoin (recherche ou fiche) : `price_cents`, sinon `price: [530]`."""
+    try:
+        price = float(ad.get("price_cents") or 0) / 100.0
+    except (TypeError, ValueError):
+        price = 0.0
+    if not price:
+        p = ad.get("price") or []
+        try:
+            price = float(p[0] if isinstance(p, list) else p) if p else 0.0
+        except (TypeError, ValueError, IndexError):
+            price = 0.0
+    return price
+
+
 def fetch_leboncoin(cfg: dict[str, Any], store: StateStore) -> list[Deal]:
     deals: list[Deal] = []
     client = Client("leboncoin", cfg, store, mobile=True)
@@ -768,6 +953,20 @@ def fetch_leboncoin(cfg: dict[str, Any], store: StateStore) -> list[Deal]:
         headers.update(_lbc_headers(cfg, store))
 
     sort_by = cfg["lbc_sort"] or "price"
+    geo = cfg.get("_geo")
+    zone: dict[str, Any] = {}
+    if geo:
+        # format de l'app (testé le 16/11/2026) : zone circulaire, rayon en mètres
+        radius_m = int(max(1.0, float(cfg.get("radius_km") or 0)) * 1000)
+        area: dict[str, Any] = {
+            "locationType": "city",
+            "area": {"lat": geo["lat"], "lng": geo["lng"], "radius": radius_m},
+        }
+        if geo.get("city"):
+            area["city"] = geo["city"]
+        zone = {"locations": [area]}
+    elif cfg["lbc_department"]:
+        zone = {"locations": [{"locationType": "department", "department_id": str(cfg["lbc_department"])}]}
     try:
         for query in shuffled(cfg["queries"]["leboncoin"]):
             for cat in cfg["lbc_categories"]:
@@ -778,23 +977,19 @@ def fetch_leboncoin(cfg: dict[str, Any], store: StateStore) -> list[Deal]:
                             "enums": {"ad_type": ["offer"]},
                             "keywords": {"text": query},
                             "ranges": {"price": {"min": int(cfg["min_price"]), "max": int(cfg["budget_max"])}},
-                            "location": {},
+                            "location": zone,
                         },
                         "limit": 35,
                         "limit_alu": 0,
                         "offset": 35 * (page - 1),
                         "disable_total": True,
-                        "extend": True,
+                        # "extend" élargit la recherche aux alentours quand il y a peu de
+                        # résultats : pas quand l'utilisateur a choisi un rayon
+                        "extend": not geo,
                         "listing_source": "direct-search" if page == 1 else "pagination",
                         "sort_by": sort_by,
                         "sort_order": "asc" if sort_by == "price" else "desc",
                     }
-                    if cfg["lbc_department"]:
-                        payload["filters"]["location"] = {
-                            "locations": [
-                                {"locationType": "department", "department_id": str(cfg["lbc_department"])}
-                            ]
-                        }
                     if cfg["lbc_owner"] in ("private", "pro"):
                         payload["owner_type"] = cfg["lbc_owner"]
 
@@ -810,15 +1005,16 @@ def fetch_leboncoin(cfg: dict[str, Any], store: StateStore) -> list[Deal]:
                     if not ads:
                         break
                     for ad in ads:
-                        price = (ad.get("price_cents") or 0) / 100.0
-                        if not price:
-                            p = ad.get("price") or []
-                            try:
-                                price = float(p[0]) if p else 0.0
-                            except (TypeError, ValueError):
-                                price = 0.0
+                        price = _lbc_price(ad)
                         loc = ad.get("location") or {}
                         owner = ad.get("owner") or {}
+                        dist = None
+                        if geo and loc.get("lat") is not None and loc.get("lng") is not None:
+                            try:
+                                dist = round(distance_km(geo["lat"], geo["lng"], float(loc["lat"]),
+                                                         float(loc["lng"])), 1)
+                            except (TypeError, ValueError):
+                                dist = None
                         deals.append(
                             Deal(
                                 source="leboncoin",
@@ -831,6 +1027,7 @@ def fetch_leboncoin(cfg: dict[str, Any], store: StateStore) -> list[Deal]:
                                 ),
                                 description=(ad.get("body") or "")[:1200],
                                 seller=str(owner.get("user_id") or owner.get("store_id") or ""),
+                                distance_km=dist,
                             )
                         )
                     polite_sleep()
@@ -1195,9 +1392,15 @@ def save_seen(path: Path, seen: dict[str, str]) -> None:
 def filter_deals(raw: Iterable[Deal], cfg: dict[str, Any]) -> list[Deal]:
     out: list[Deal] = []
     dropped: dict[str, int] = {}
+    # Filet de sécurité si Leboncoin élargit la zone (ou ignore le filtre) : 5 km de
+    # marge, la position d'une annonce étant souvent le centre de sa commune.
+    radius = float(cfg.get("radius_km") or 0) if cfg.get("_geo") else 0.0
     for d in raw:
         d.title = re.sub(r"\s+", " ", d.title).strip()
         if not d.title:
+            continue
+        if radius and d.distance_km is not None and d.distance_km > radius + 5:
+            dropped["hors zone"] = dropped.get("hors zone", 0) + 1
             continue
 
         ok, why = is_relevant(d.title, d.description, d.price, cfg)
@@ -1277,6 +1480,12 @@ def truncate(s: str, n: int) -> str:
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
+def where(d: Deal) -> str:
+    """« Pessac 33600 · 5 km » (distance seulement si une `location` est configurée)."""
+    dist = f"{d.distance_km:.0f} km" if d.distance_km is not None else ""
+    return " · ".join(x for x in (d.location, dist) if x)
+
+
 def print_table(deals: list[Deal], cfg: dict[str, Any]) -> None:
     if not deals:
         hidden = cfg.get("_hidden", 0)
@@ -1302,8 +1511,8 @@ def print_table(deals: list[Deal], cfg: dict[str, Any]) -> None:
         extra = []
         if d.shipping:
             extra.append(f"livraison {d.shipping:.0f}€")
-        if d.location:
-            extra.append(d.location)
+        if d.location or d.distance_km is not None:
+            extra.append(where(d))
         if d.reasons:
             extra.append(" · ".join(d.reasons))
         if d.price_per_game and d.games >= 2:
@@ -1323,13 +1532,17 @@ def print_table(deals: list[Deal], cfg: dict[str, Any]) -> None:
 # =============================================================================
 CSV_FIELDS = [
     "vu_le", "source", "score", "prix", "livraison", "total", "jeux", "modele",
-    "titre", "ville", "vendeur", "url", "statut", "motif", "verifie_le", "echecs",
+    "titre", "ville", "distance_km", "vendeur", "url", "statut", "motif", "verifie_le", "echecs",
+    "en_ligne_le",
 ]
 CSV_DELIMITER = ";"
 
 ST_OK = "ok"
 ST_DEAD = "mort"
 ST_UNKNOWN = "incertain"
+# Annonce en ligne mais dont le prix est passé au-dessus du budget : ce n'est plus
+# une affaire. Ligne retirée tout de suite (ce statut ne reste jamais dans le CSV).
+ST_OVER = "hors budget"
 
 # Une annonce renvoyée par une recherche de cette passe est en ligne : inutile
 # d'ouvrir sa page pour le savoir (et c'est une requête de moins vers le site).
@@ -1337,7 +1550,9 @@ SEEN_IN_SEARCH = "vu en recherche"
 
 # Champs rafraîchis quand une annonce déjà présente réapparaît (prix qui baisse...).
 # `vu_le` n'en fait pas partie : c'est la date de première apparition.
-REFRESH_FIELDS = ("score", "prix", "livraison", "total", "jeux", "modele", "titre", "ville", "vendeur")
+REFRESH_FIELDS = (
+    "score", "prix", "livraison", "total", "jeux", "modele", "titre", "ville", "distance_km", "vendeur",
+)
 
 
 def canon_url(url: str) -> str:
@@ -1439,6 +1654,22 @@ def mark_live(row: dict[str, str], now: str) -> None:
     row["motif"] = SEEN_IN_SEARCH
     row["verifie_le"] = now
     row["echecs"] = "0"
+    row["en_ligne_le"] = now
+
+
+def _ts(value: str | None) -> float:
+    try:
+        return datetime.fromisoformat(value or "").timestamp()
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def last_online(row: dict[str, str]) -> float:
+    """Dernière fois que l'annonce a été vue en ligne (recherche ou vérification).
+
+    Les lignes écrites avant la colonne `en_ligne_le` retombent sur `vu_le`.
+    """
+    return _ts(row.get("en_ligne_le")) or _ts(row.get("vu_le"))
 
 
 def row_from_deal(d: Deal, now: str) -> dict[str, str]:
@@ -1453,6 +1684,7 @@ def row_from_deal(d: Deal, now: str) -> dict[str, str]:
         "modele": d.model,
         "titre": d.title,
         "ville": d.location,
+        "distance_km": f"{d.distance_km:.0f}" if d.distance_km is not None else "",
         "vendeur": d.seller,
         "url": clean_url(d.url),
     }
@@ -1513,7 +1745,7 @@ def _int(v: Any) -> int:
 
 
 # Quand deux lignes désignent la même annonce, on garde le lien le plus « vivant ».
-_STATUS_RANK = {ST_OK: 3, "": 2, ST_UNKNOWN: 1, ST_DEAD: 0}
+_STATUS_RANK = {ST_OK: 3, "": 2, ST_UNKNOWN: 1, ST_DEAD: 0, ST_OVER: 0}
 
 
 def _absorb(keep: dict[str, str], dup: dict[str, str]) -> None:
@@ -1523,6 +1755,8 @@ def _absorb(keep: dict[str, str], dup: dict[str, str]) -> None:
             keep[k] = dup.get(k, "")
     if dup.get("vu_le") and (not keep.get("vu_le") or dup["vu_le"] < keep["vu_le"]):
         keep["vu_le"] = dup["vu_le"]
+    if (dup.get("en_ligne_le") or "") > (keep.get("en_ligne_le") or ""):
+        keep["en_ligne_le"] = dup["en_ligne_le"]
     if dup.get("vendeur") and not keep.get("vendeur"):
         keep["vendeur"] = dup["vendeur"]
 
@@ -1560,6 +1794,8 @@ def merge_rows(
 
     for row in existing:
         row["url"] = clean_url(row.get("url") or "") or (row.get("url") or "")
+        if not row.get("en_ligne_le") and row.get("statut") == ST_OK:
+            row["en_ligne_le"] = row.get("verifie_le") or ""  # CSV d'avant cette colonne
         target, _ = find(row)
         if target is not None:
             _absorb(target, row)
@@ -1634,6 +1870,9 @@ LBC_STATES = {
     "deleted": "annonce supprimée",
     "disabled": "annonce désactivée",
 }
+# États sans retour possible. « En pause » ou « désactivée » (modération) peuvent
+# revenir : ceux-là attendent une 2e confirmation.
+LBC_FINAL_STATES = {"expired", "deleted"}
 
 # Une annonce Vinted vendue renvoie toujours HTTP 200 avec une page normale :
 # seul l'état embarqué dans la page le dit (`"is_closed":true,"item_id":"…"`),
@@ -1667,6 +1906,8 @@ class Verdict:
     expired: bool = False   # cookie de session périmé (Vinted /session-refresh) : à rejouer sans cookies
     code: int = 0
     retry_after: float = 0.0
+    final: bool = False     # « mort » sans appel (410, vendue) : retirée sans attendre de 2e verdict
+    price: float = 0.0      # prix actuel lu sur l'annonce (0 = inconnu)
 
 
 def _classify_link(source: str, code: int, title: str, body: str) -> tuple[str, str, bool]:
@@ -1792,7 +2033,8 @@ class LinkChecker:
             return Verdict(ST_UNKNOWN, f"réseau ({e.__class__.__name__})", network=True)
         code = int(getattr(r, "status_code", 0) or 0)
         if code in DEAD_STATUS:
-            return Verdict(ST_DEAD, f"HTTP {code}", code=code)
+            # 410 Gone = annonce supprimée : l'API ne le renvoie pas pour un refus (403)
+            return Verdict(ST_DEAD, f"HTTP {code}", code=code, final=(code == 410))
         if code in BLOCKED_STATUS or Client._is_challenge(r):
             return Verdict(ST_UNKNOWN, f"HTTP {code} (accès refusé)", blocked=True, code=code,
                            retry_after=_retry_after(r))
@@ -1806,8 +2048,9 @@ class LinkChecker:
             if isinstance(data, dict) and data.get("list_id"):
                 state = str(data.get("status") or "active").lower()
                 if state == "active":
-                    return Verdict(ST_OK, code=code)
-                return Verdict(ST_DEAD, LBC_STATES.get(state, f"annonce {state}"), code=code)
+                    return Verdict(ST_OK, code=code, price=_lbc_price(data))
+                return Verdict(ST_DEAD, LBC_STATES.get(state, f"annonce {state}"), code=code,
+                               final=state in LBC_FINAL_STATES)
         return Verdict(ST_UNKNOWN, f"HTTP {code} (réponse inattendue)", code=code)
 
     def _probe_page(self, url: str) -> Verdict:
@@ -1862,6 +2105,8 @@ class LinkChecker:
             status, why, blocked = _classify_link(self.source, code, _page_title(head), head.lower())
             verdict = Verdict(status, why, blocked=blocked, code=code,
                               retry_after=_retry_after(r) if blocked else 0.0)
+            if status == ST_DEAD and item and code in DEAD_STATUS:
+                verdict.final = True  # Vinted : 404 = annonce supprimée (un refus répond 403/429)
             if status != ST_OK:
                 return verdict
             if self.source == "ebay" and "/itm/" not in final_low:
@@ -1870,7 +2115,7 @@ class LinkChecker:
                 return Verdict(ST_DEAD, "redirige vers une autre page", code=code)
             if item:
                 if closed:
-                    return Verdict(ST_DEAD, "vendu", code=code)
+                    return Verdict(ST_DEAD, "vendu", code=code, final=True)
                 if closed is None:
                     return Verdict(ST_OK, "page en ligne (état vendu non trouvé)", code=code)
                 if reserved:
@@ -1883,14 +2128,41 @@ class LinkChecker:
                 pass
 
 
-def _apply_verdict(row: dict[str, str], v: Verdict, when: str) -> None:
+def _confirmations(cfg: dict[str, Any]) -> int:
+    return max(1, int(cfg.get("verify_confirmations") or 1))
+
+
+def _apply_price(row: dict[str, str], price: float, cfg: dict[str, Any]) -> None:
+    """Prix relu sur l'annonce : mis à jour dans la ligne. S'il a augmenté au point de
+    dépasser le budget, l'annonce n'est plus une affaire -> statut « hors budget »."""
+    old = parse_price(row.get("prix") or "")
+    if old is not None and abs(price - old) < 0.5:
+        return
+    ship = parse_price(row.get("livraison") or "") or 0.0
+    row["prix"] = f"{price:.2f}"
+    row["total"] = f"{price + ship:.2f}"
+    budget = float(cfg.get("budget_max") or 0)
+    if budget and old is not None and price > old and price + ship > budget:
+        row["statut"] = ST_OVER
+        row["motif"] = f"prix passé de {old:.0f} à {price:.0f} € (budget {budget:.0f} €)"
+    elif old is not None:
+        row["motif"] = f"prix {old:.0f} -> {price:.0f} €"
+
+
+def _apply_verdict(row: dict[str, str], v: Verdict, when: str, cfg: dict[str, Any]) -> None:
     row["statut"] = v.status
     row["motif"] = v.motif
     row["verifie_le"] = when
     if v.status == ST_DEAD:
-        row["echecs"] = str(_int(row.get("echecs")) + 1)
+        n = _int(row.get("echecs")) + 1
+        if v.final:
+            n = max(n, _confirmations(cfg))  # sans appel : retirée dès ce verdict
+        row["echecs"] = str(n)
     elif v.status == ST_OK:
         row["echecs"] = "0"
+        row["en_ligne_le"] = when
+        if v.price > 0:
+            _apply_price(row, v.price, cfg)
     # incertain : on garde le compteur, un 5xx n'annule pas un « mort » déjà vu
 
 
@@ -1905,7 +2177,11 @@ def verify_rows(
     """
     stats = {ST_OK: 0, ST_DEAD: 0, ST_UNKNOWN: 0, "non_testes": 0, "reportes": 0, "interrompu": 0}
     store = store or StateStore(cfg["session_file"])
-    ttl = max(0.0, float(cfg.get("verify_ttl_hours") or 0)) * 3600.0
+    ttl_default = max(0.0, float(cfg.get("verify_ttl_hours") or 0)) * 3600.0
+    ttl_by_source = {
+        src: max(0.0, float(h or 0)) * 3600.0
+        for src, h in (cfg.get("verify_ttl_hours_by_source") or {}).items()
+    }
     retry = max(0.0, float(cfg.get("verify_retry_hours") or 0)) * 3600.0
     dead_retry = max(0.0, float(cfg.get("verify_dead_retry_minutes") or 0)) * 60.0
     force = bool(cfg.get("_verify_all"))
@@ -1916,12 +2192,10 @@ def verify_rows(
     for row in rows:
         if not canon_url(row.get("url") or ""):
             continue
-        try:
-            last = datetime.fromisoformat(row.get("verifie_le") or "").timestamp()
-        except Exception:
-            last = 0.0
+        last = _ts(row.get("verifie_le"))
         age = now - last if last else None
         statut = row.get("statut")
+        ttl = ttl_by_source.get(row.get("source") or "", ttl_default)
         if not force and age is not None:
             if statut == ST_OK and ttl and age < ttl:
                 continue
@@ -2016,12 +2290,12 @@ def verify_rows(
                 continue
             net_errors[source] = 0
 
-            _apply_verdict(row, verdict, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+            _apply_verdict(row, verdict, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), cfg)
             stats[verdict.status] += 1
-            if verdict.status != ST_OK and shown < 12:
+            if row["statut"] != ST_OK and shown < 12:
                 shown += 1
                 print(paint(
-                    f"     [{verdict.status}] {truncate(row.get('titre') or row['url'], 60)} — {verdict.motif}",
+                    f"     [{row['statut']}] {truncate(row.get('titre') or row['url'], 60)} — {row['motif']}",
                     "dim",
                 ))
     except KeyboardInterrupt:
@@ -2059,19 +2333,32 @@ def update_csv(
                 mark_live(row, now)
                 seen_live += 1
 
-    removed = 0
+    removed = {"mort": 0, ST_OVER: 0, "perime": 0}
     pending_dead = 0
     interrupted = False
+    stale_days = max(0.0, float(cfg.get("stale_days") or 0))
     if rows and cfg.get("verify_links", True):
         vstats = verify_rows(rows, cfg, store)
         interrupted = bool(vstats["interrompu"])
-        confirmations = max(1, int(cfg.get("verify_confirmations") or 1))
+        confirmations = _confirmations(cfg)
+        oldest = time.time() - stale_days * 86400 if stale_days else 0.0
         keep: list[dict[str, str]] = []
         for row in rows:
-            if row.get("statut") == ST_DEAD:
-                if _int(row.get("echecs")) >= confirmations:
-                    removed += 1
-                    continue
+            st = row.get("statut")
+            if st == ST_OVER:
+                removed[ST_OVER] += 1
+                continue
+            if st == ST_DEAD and _int(row.get("echecs")) >= confirmations:
+                removed["mort"] += 1
+                continue
+            # Plus vue en ligne depuis `stale_days` et impossible à confirmer depuis
+            # (source qui refuse la vérification, page illisible...) : c'est fini.
+            # Une ligne « ok » ou jamais vérifiée n'est pas concernée : elle sera
+            # d'abord revérifiée.
+            if oldest and st in (ST_DEAD, ST_UNKNOWN) and 0 < last_online(row) < oldest:
+                removed["perime"] += 1
+                continue
+            if st == ST_DEAD:
                 pending_dead += 1
             keep.append(row)
         rows = keep
@@ -2109,8 +2396,12 @@ def update_csv(
             extra.append(f"{stats['republies']} republiée(s) (lien remplacé)")
         if stats["doublons"]:
             extra.append(f"{stats['doublons']} doublon(s) fusionné(s)")
-        if removed:
-            extra.append(f"{removed} lien(s) mort(s) retiré(s)")
+        if removed["mort"]:
+            extra.append(f"{removed['mort']} morte(s)/vendue(s) retirée(s)")
+        if removed[ST_OVER]:
+            extra.append(f"{removed[ST_OVER]} retirée(s) car le prix dépasse maintenant le budget")
+        if removed["perime"]:
+            extra.append(f"{removed['perime']} retirée(s) car plus vue(s) en ligne depuis {stale_days:g} j")
         if pending_dead:
             extra.append(f"{pending_dead} mort(s) à confirmer")
         print(msg + (" — " + ", ".join(extra) if extra else ""))
@@ -2147,7 +2438,7 @@ def notify_discord(webhook: str, deals: list[Deal], cfg: dict[str, Any]) -> None
                         {"name": "Source", "value": d.source, "inline": True},
                         {"name": "Modèle", "value": d.model or "?", "inline": True},
                     ],
-                    "footer": {"text": (d.location or "")[:60]},
+                    "footer": {"text": where(d)[:60]},
                 }
             ]
         }
@@ -2163,6 +2454,14 @@ def run_once(cfg: dict[str, Any], show_all: bool) -> list[Deal]:
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     store = StateStore(cfg["session_file"])
+    if "_geo" not in cfg:  # une fois par lancement (en --watch : pas à chaque passe)
+        geo = cfg["_geo"] = resolve_location(cfg, store)
+        if geo:
+            others = [s for s in ("vinted", "ebay") if cfg["sources"].get(s)]
+            print(
+                f"→ Zone : {geo['label']}, {float(cfg.get('radius_km') or 0) or 1:g} km autour — Leboncoin"
+                + (" (Vinted/eBay : toute la France, envoi postal)" if others else "")
+            )
     fetchers = [
         ("leboncoin", "Leboncoin", fetch_leboncoin),
         ("vinted", "Vinted", fetch_vinted),
@@ -2239,6 +2538,11 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
         cfg["ebay_pages"] = args.pages
     if args.department:
         cfg["lbc_department"] = args.department
+    if args.location is not None:
+        cfg["location"] = args.location
+        cfg["location_coords"] = None  # la ville donnée en ligne de commande l'emporte
+    if args.radius is not None:
+        cfg["radius_km"] = args.radius
     if args.discord:
         cfg["discord_webhook"] = args.discord
     if args.csv:
@@ -2268,8 +2572,11 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         try:
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+            # line_buffering : redirigée vers un fichier (> log.txt, tâche planifiée),
+            # la sortie serait sinon retenue par blocs de 8 Ko et resterait vide
+            # pendant toute une vérification (et perdue si le processus est tué).
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
         except Exception:
             pass
 
@@ -2286,6 +2593,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--sources", help="ex: leboncoin,vinted,ebay")
     p.add_argument("--pages", type=int, help="pages par recherche")
     p.add_argument("--department", help="département Leboncoin (ex: 75)")
+    p.add_argument("--location", metavar="VILLE",
+                   help='ville ou code postal, ex: "Bordeaux", "33000" ("" = toute la France)')
+    p.add_argument("--radius", type=float, metavar="KM", help="rayon autour de --location, en km")
     p.add_argument("--discord", help="webhook Discord pour les alertes")
     p.add_argument("--csv", help="fichier CSV de sortie")
     p.add_argument("--json", dest="json_out", help="export JSON de cette passe")
@@ -2305,11 +2615,21 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
 
     cfg = build_config(args)
+    # Un verrou pour tous les fichiers d'état (CSV, seen.json, session), posé à côté d'eux.
+    lock = RunLock(Path(cfg["session_file"]).with_name("ps5_deal_finder.lock"))
+    busy = (
+        f"  [!] Une autre instance de ps5_deal_finder tourne déjà ({lock.holder()}) sur ces"
+        " fichiers. Deux passes en même temps vérifieraient les mêmes liens et la dernière"
+        " écraserait le CSV de l'autre : attends qu'elle finisse ou arrête-la."
+    )
 
     if args.verify_only:
         csv_path = Path(cfg["csv_file"])
         if not csv_path.exists():
             print(f"  [!] {csv_path} n'existe pas encore : lance d'abord une passe normale.")
+            return 1
+        if not lock.acquire():
+            print(busy, file=sys.stderr)
             return 1
         print(f"→ Nettoyage de {csv_path} (dédoublonnage + liens)")
         try:
@@ -2317,6 +2637,8 @@ def main(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:
             print("Stop.")
             return 130
+        finally:
+            lock.release()
         return 0
 
     if args.watch:
@@ -2325,23 +2647,41 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Surveillance toutes les ~{base}s (±{jit:.0%}) — Ctrl+C pour arrêter.")
         try:
             while True:
-                try:
-                    print(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} =====")
-                    deals = run_once(cfg, show_all=False)
-                    if deals:
-                        print_table(deals, cfg)
-                except Exception as e:
-                    print(f"  [!] Erreur: {e}", file=sys.stderr)
+                print(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} =====")
+                # Verrou pris passe par passe, pas pendant l'attente : un --verify-only
+                # lancé à la main entre deux passes reste possible.
+                if not lock.acquire():
+                    print(f"  Passe sautée : une autre instance tourne ({lock.holder()}).")
+                else:
+                    try:
+                        deals = run_once(cfg, show_all=False)
+                        if deals:
+                            print_table(deals, cfg)
+                    except LocationError as e:  # 1re passe seulement : la zone est ensuite gardée
+                        print(f"  [!] Localisation : {e}", file=sys.stderr)
+                        return 2
+                    except Exception as e:
+                        print(f"  [!] Erreur: {e}", file=sys.stderr)
+                    finally:
+                        lock.release()
                 time.sleep(base * random.uniform(1 - jit, 1 + jit))
         except KeyboardInterrupt:
             print("\nStop.")
             return 0
     else:
+        if not lock.acquire():
+            print(busy, file=sys.stderr)
+            return 1
         try:
             deals = run_once(cfg, show_all=args.all)
         except KeyboardInterrupt:  # le CSV a déjà été enregistré avant de remonter jusqu'ici
             print("Stop.")
             return 130
+        except LocationError as e:
+            print(f"  [!] Localisation : {e}", file=sys.stderr)
+            return 2
+        finally:
+            lock.release()
         print_table(deals, cfg)
         if args.json_out:
             export = cfg.get("_all_deals", deals)

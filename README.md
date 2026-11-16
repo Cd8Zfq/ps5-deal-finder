@@ -24,6 +24,9 @@ python ps5_deal_finder.py
 # 500 € max, sans exiger de jeux, 2 manettes minimum
 python ps5_deal_finder.py --max-price 500 --no-games --two-controllers
 
+# Leboncoin dans un rayon de 30 km autour de Bordeaux (ville ou code postal)
+python ps5_deal_finder.py --location "Bordeaux" --radius 30
+
 # Surveiller toutes les 5 minutes -> alerte uniquement les nouvelles annonces
 python ps5_deal_finder.py --watch 300
 
@@ -59,16 +62,21 @@ Tout est en haut du fichier `ps5_deal_finder.py`, dans le dictionnaire `CONFIG` 
 | `market_floor` | `320` | prix plancher réaliste d'une PS5 nue (détecte les "trop beaux" prix) |
 | `queries` | `ps5`, `playstation 5`… | mots-clés par site |
 | `sources` | tout `True` | activer/désactiver Leboncoin / Vinted / eBay |
-| `lbc_department` | `None` | ex. `"75"`, `"69"` : restreindre à un département |
+| `location` | `""` | ville ou code postal du centre de recherche (`"Bordeaux"`, `"33000"`, `"Lyon 69003"`) ; `""` = toute la France. Aussi `--location` |
+| `radius_km` | `30` | rayon autour de `location`, en km. Aussi `--radius` |
+| `location_coords` | `None` | `(lat, lng)` du centre, à la place de `location` (aucune requête de géocodage) |
+| `lbc_department` | `None` | ex. `"75"`, `"69"` : restreindre à un département (ignoré si `location` est renseignée) |
 | `lbc_owner` | `"all"` | `"private"` = particuliers uniquement |
 | `lbc_pages`, `vinted_pages`, `ebay_pages` | 3 / 2 / 2 | profondeur de recherche |
 | `discord_webhook` | `""` | webhook Discord pour les alertes |
 | `csv_file` | `ps5_deals.csv` | export cumulatif dédoublonné (séparateur `;`, ouvrable dans Excel) |
 | `verify_links` | `True` | vérifier que chaque lien du CSV répond encore |
 | `verify_ttl_hours` | `24` | un lien `ok` n'est revérifié qu'après N heures |
+| `verify_ttl_hours_by_source` | `{"leboncoin": 6, "vinted": 6}` | même chose par source : une bonne affaire Leboncoin/Vinted part en quelques heures |
 | `verify_retry_hours` | `3` | un lien `incertain` n'est retenté qu'après N heures ; une source qui refuse la vérification est mise en pause N heures |
 | `verify_dead_retry_minutes` | `30` | un lien `mort` est recontrôlé après N minutes (confirmation) |
-| `verify_confirmations` | `2` | nombre de verdicts `mort` avant de retirer la ligne (`1` = immédiat) |
+| `verify_confirmations` | `2` | nombre de verdicts `mort` avant de retirer la ligne (`1` = immédiat) ; un verdict sans appel (Leboncoin 410, Vinted vendu/404) retire dès le 1er |
+| `stale_days` | `7` | une ligne `incertain`/`mort` plus vue en ligne depuis N jours est retirée (`0` = jamais) |
 | `verify_max` | `200` | liens vérifiés max par passe (`0` = illimité) |
 | `verify_delay` | `(0.8, 2.0)` | pause entre deux vérifications d'une même source (secondes), doublée après chaque refus |
 | `verify_retries` | `2` | nouveaux essais sur un lien refusé (403/429/challenge) avant de mettre la source en pause |
@@ -80,6 +88,25 @@ Tout est en haut du fichier `ps5_deal_finder.py`, dans le dictionnaire `CONFIG` 
 | `cooldown_base`, `cooldown_max` | 900 / 21600 s | pause d'une source bloquée |
 
 Les options CLI (`--max-price`, `--no-games`, `--sources`, …) écrasent la config.
+
+### Localisation
+
+Avec `location` (ou `--location`), **Leboncoin** ne cherche que dans un cercle de `radius_km`
+autour de la ville : c'est le filtre de zone de l'app (rayon autour d'un point, sans l'option
+« élargir aux alentours »). Chaque annonce affiche sa distance (`Pessac 33600 · 7 km`), aussi dans
+la colonne `distance_km` du CSV, et une annonce que Leboncoin renverrait quand même à plus de
+`radius_km` + 5 km est écartée (« hors zone »).
+
+- La ville est convertie en coordonnées (centre de la commune) **une seule fois** via
+  [geo.api.gouv.fr](https://geo.api.gouv.fr) (API publique de l'État, sans clé), puis gardée dans
+  `session_state.json`. Pour n'envoyer aucune requête, renseigne `location_coords = (lat, lng)`.
+- Code postal partagé par plusieurs communes : la plus peuplée est prise ; ajoute le nom pour
+  choisir (`"33140 Cadaujac"`). Ville introuvable : le script s'arrête au lieu de chercher en
+  silence dans toute la France.
+- **Vinted et eBay restent nationaux** : ce sont des ventes avec envoi postal, et leurs recherches
+  n'ont pas de filtre de zone fiable. Pour du local uniquement : `--sources leboncoin`.
+- Le CSV est cumulatif : les annonces enregistrées avant d'avoir choisi une zone y restent jusqu'à
+  ce qu'elles soient vendues. Pour un fichier propre à la zone : `--csv ps5_bordeaux.csv`.
 
 ### eBay : utiliser l'API officielle (recommandé)
 
@@ -130,8 +157,10 @@ Le CSV n'est plus complété « en aveugle » : à chaque passe il est relu, fus
 de l'antivirus est réessayé). Il reçoit **toutes** les annonces de la passe, pas seulement celles
 affichées comme nouvelles dans le terminal : les déjà vues y sont rafraîchies.
 
-Colonnes ajoutées : `vendeur` (identifiant du vendeur), `statut`, `motif` (pourquoi ce statut),
-`verifie_le`, `echecs`. `vu_le` est la date de **première** apparition de l'annonce.
+Colonnes ajoutées : `distance_km` (distance au centre `location`, Leboncoin), `vendeur`
+(identifiant du vendeur), `statut`, `motif` (pourquoi ce statut),
+`verifie_le`, `echecs`, `en_ligne_le` (dernière fois que l'annonce a été vue en ligne, en recherche
+ou à la vérification). `vu_le` est la date de **première** apparition de l'annonce.
 
 - **Dédoublonnage** — deux clés :
   1. l'**identifiant de l'annonce** (pas l'URL brute) : `leboncoin:3310134487`, `vinted:10816990226`,
@@ -149,7 +178,9 @@ Colonnes ajoutées : `vendeur` (identifiant du vendeur), `statut`, `motif` (pour
   2. les autres sont réellement ouvertes, avec l'identité persistée du scraper (empreinte +
      cookies, dont `datadome`) plutôt qu'une session neuve à chaque lien :
      - **Leboncoin** : API interne de l'annonce (`api.leboncoin.fr/finder/classified/{id}`, JSON
-       de 5 Ko) : `"status": "active"` = `ok`, `410` ou statut `paused`/`expired`/`deleted` = `mort` ;
+       de 5 Ko) : `"status": "active"` = `ok`, `410` ou statut `paused`/`expired`/`deleted` = `mort`.
+       Le prix actuel y est relu : une baisse met la ligne à jour ; une **hausse au-dessus du
+       budget** retire la ligne (ce n'est plus une affaire) ;
      - **Vinted** : la page est lue jusqu'à l'état de l'annonce (`"is_closed"`, à ~1,5 Mo du début).
        Une annonce **vendue** répond HTTP 200 avec une page normale : seul cet état le dit
        (motif `vendu`). `404` = `mort` ; une annonce réservée reste `ok` (motif `réservé`) ;
@@ -168,15 +199,26 @@ Colonnes ajoutées : `vendeur` (identifiant du vendeur), `statut`, `motif` (pour
   redirection `/session-refresh` quand son cookie de session expire : ce n'est pas une annonce
   morte, le lien est rejoué sans cookies.
 
-  Un lien vu `mort` n'est retiré qu'après **deux verdicts concordants** (`verify_confirmations`,
-  colonne `echecs`), espacés de `verify_dead_retry_minutes` (30 min). Une annonce retirée à tort
-  qui réapparaît dans une recherche est de toute façon remise dans le CSV.
+  Retrait des lignes :
+  - **verdict sans appel** → retirée dès la 1ʳᵉ vérification : Leboncoin `410` ou annonce
+    `expired`/`deleted`, annonce Vinted **vendue** ou en `404` (un refus de Vinted répond 403/429,
+    jamais 404) ;
+  - **verdict ambigu** (Leboncoin `404` ou « en pause », redirection, page « introuvable », eBay)
+    → retirée après **deux verdicts concordants** (`verify_confirmations`, colonne `echecs`),
+    espacés de `verify_dead_retry_minutes` (30 min) ;
+  - **prix passé au-dessus du budget** (Leboncoin) → retirée tout de suite ;
+  - **plus vue en ligne depuis `stale_days` jours** (7) alors qu'elle est `incertain`/`mort` : la
+    source refuse la vérification (eBay depuis une IP bloquée) ou la page reste illisible.
+    Une ligne `ok` n'est jamais retirée sur ce critère : elle est d'abord revérifiée.
+
+  Une annonce retirée à tort qui réapparaît dans une recherche est de toute façon remise dans le CSV.
   `--verify-all` ignore les délais et les pauses, et vérifie tout de suite.
 
   Les colonnes `statut` / `verifie_le` servent de cache : `verify_max` liens sont vérifiés par
   passe (200 par défaut, en alternant les sources), les suivants au prochain lancement, et un
-  lien `ok` n'est revérifié qu'au bout de `verify_ttl_hours` (24 h). **Ctrl+C** pendant la
-  vérification enregistre ce qui a déjà été vérifié.
+  lien `ok` n'est revérifié qu'au bout de `verify_ttl_hours` (24 h ; 6 h pour Leboncoin et
+  Vinted, `verify_ttl_hours_by_source`). **Ctrl+C** pendant la vérification enregistre ce qui
+  a déjà été vérifié.
 
 Exemple de sortie :
 
@@ -184,16 +226,23 @@ Exemple de sortie :
   Vérification de 30 lien(s) (30 cette passe, 161 à la suivante)…
      [mort] PS5 Pro — HTTP 404
      [mort] PlayStation 5 — vendu
+     [hors budget] PS5 slim + 3 jeux — prix passé de 550 à 650 € (budget 600 €)
      vinted : HTTP 429 (accès refusé) -> pause 17s puis nouvel essai (1/2)
   Liens : 75 en ligne d'après la recherche · vérifiés : 5 ok, 25 mort(s) · 161 à la passe suivante
-  CSV ps5_deals.csv : 749 ligne(s) — +68 nouvelle(s), 7 mise(s) à jour, 18 lien(s) mort(s) retiré(s), 108 mort(s) à confirmer
-  Statuts : 282 ok, 108 mort, 198 incertain, 161 non vérifié
+  CSV ps5_deals.csv : 727 ligne(s) — +68 nouvelle(s), 7 mise(s) à jour, 22 morte(s)/vendue(s) retirée(s), 1 retirée(s) car le prix dépasse maintenant le budget, 3 mort(s) à confirmer
+  Statuts : 282 ok, 3 mort, 198 incertain, 161 non vérifié
 ```
 
 > eBay renvoie souvent **403** ou une page « Nous sommes désolés » aux requêtes HTTP depuis une
 > IP datacenter : sa vérification est alors mise en pause et ses liens restent inchangés, plutôt
 > que d'être supprimés à tort. `--verify-only --verify-max 0` traite tout le fichier d'un coup ;
 > relancé après `verify_dead_retry_minutes`, il retire les liens confirmés morts.
+
+**Une seule instance à la fois** : une 2ᵉ instance lancée pendant qu'une passe tourne s'arrête
+tout de suite (« Une autre instance … tourne déjà (PID …) ») au lieu de vérifier les mêmes liens en
+parallèle et d'écraser le CSV de l'autre. Le verrou (`ps5_deal_finder.lock`, à côté de
+`session_state.json`) disparaît avec le processus, même tué : rien à supprimer à la main. En
+`--watch`, il n'est pris que pendant chaque passe : un `--verify-only` entre deux passes reste possible.
 
 
 ---
