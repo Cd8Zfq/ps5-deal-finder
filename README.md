@@ -30,8 +30,8 @@ python ps5_deal_finder.py --location "Bordeaux" --radius 30
 # Surveiller toutes les 5 minutes -> alerte uniquement les nouvelles annonces
 python ps5_deal_finder.py --watch 300
 
-# Seulement Leboncoin + Vinted, sur 2 pages, export JSON + CSV
-python ps5_deal_finder.py --sources leboncoin,vinted --pages 2 --json deals.json
+# Seulement Leboncoin + Vinted, sur 2 pages
+python ps5_deal_finder.py --sources leboncoin,vinted --pages 2
 
 # Voir aussi les annonces déjà vues
 python ps5_deal_finder.py --all
@@ -68,7 +68,6 @@ Tout est en haut du fichier `ps5_deal_finder.py`, dans le dictionnaire `CONFIG` 
 | `lbc_department` | `None` | ex. `"75"`, `"69"` : restreindre à un département (ignoré si `location` est renseignée) |
 | `lbc_owner` | `"all"` | `"private"` = particuliers uniquement |
 | `lbc_pages`, `vinted_pages`, `ebay_pages` | 3 / 2 / 2 | profondeur de recherche |
-| `discord_webhook` | `""` | webhook Discord pour les alertes |
 | `csv_file` | `ps5_deals.csv` | export cumulatif dédoublonné (séparateur `;`, ouvrable dans Excel) |
 | `verify_links` | `True` | vérifier que chaque lien du CSV répond encore |
 | `verify_ttl_hours` | `24` | un lien `ok` n'est revérifié qu'après N heures |
@@ -148,7 +147,12 @@ BON     520€     520€    3 slim    leboncoin  PS5 Slim
      2026-11-13 08:02  Villenave-d'Ornon 33140  |  3 jeux · 2 manettes · slim  |  ~130€/jeu
 ```
 
-+ `ps5_deals.csv` (cumulatif, dédoublonné, liens vérifiés) + `seen.json` (déduplication watch) + `--json`.
++ `ps5_deals.csv` (cumulatif, dédoublonné, liens vérifiés) + `seen.json` (annonces déjà vues : seules
+les nouvelles sont affichées).
+
+Le script est un seul fichier, découpé en 10 parties numérotées (plan en tête de
+`ps5_deal_finder.py`) : CONFIG, mots-clés, HTTP, localisation, filtres, sources, CSV,
+vérification des liens, affichage, lancement. Les réglages sont tous dans `CONFIG`.
 
 ### Le CSV : dédoublonnage et liens vérifiés
 

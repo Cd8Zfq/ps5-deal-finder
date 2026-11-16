@@ -1,0 +1,15 @@
+# Environnement Python
+venv/
+__pycache__/
+*.pyc
+
+# État local : cookies et jetons de session (ne pas partager), annonces déjà vues
+session_state.json
+seen.json
+ps5_deal_finder.lock
+*.tmp
+
+# Données récupérées (annonces, identifiants de vendeurs) et sauvegardes
+*.csv
+*.xlsx
+*.bak
