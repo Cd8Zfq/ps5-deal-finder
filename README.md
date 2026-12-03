@@ -3,8 +3,10 @@
 Scraper multi-sites pour trouver une **PS5 d'occasion sous un budget, jeux inclus**.
 Sources : **Leboncoin**, **Vinted**, **eBay** (API officielle ou scraping).
 
-Testé le 13/11/2026 : Leboncoin (API interne) et Vinted (API `svc-catalogue`) OK.
-eBay HTML est bloqué sur certaines IP → utiliser l'API officielle (gratuite).
+Testé le 18/11/2026 : Leboncoin dans un navigateur visible (Playwright et Selenium) et Vinted
+(API `svc-catalogue`) OK, en parallèle. eBay : nouvelle mise en page des résultats (`li.s-card`)
+prise en charge, mais l'IP de test est refusée (403) même dans un vrai navigateur → l'API
+officielle (gratuite) reste la voie sûre.
 
 ---
 
@@ -14,6 +16,14 @@ eBay HTML est bloqué sur certaines IP → utiliser l'API officielle (gratuite).
 cd ps5-deal-finder
 python -m pip install -r requirements.txt
 ```
+
+`requirements.txt` installe aussi l'OCR local (RapidOCR, ~100 Mo) qui lit les jeux sur les photos
+des annonces Vinted. Ses versions sont figées : Windows 11 (Smart App Control) bloque des DLL trop
+récentes (numpy 2.5 par exemple). Sans OCR le script tourne comme avant, sans cette lecture.
+
+Il installe enfin **Playwright** et **Selenium**, qui pilotent le Edge déjà installé (ou Chrome) :
+pas de `playwright install`, aucun navigateur à télécharger. Sans eux, Leboncoin et eBay repassent
+en HTTP (curl_cffi), comme avant.
 
 ## 2. Lancer
 
@@ -44,6 +54,13 @@ python ps5_deal_finder.py --verify-only --verify-all
 
 # Écrire le CSV sans vérifier les liens (rapide)
 python ps5_deal_finder.py --no-verify
+
+# Moteur du navigateur : tout en Selenium, ou Leboncoin en Playwright et eBay sans navigateur
+python ps5_deal_finder.py --browser selenium
+python ps5_deal_finder.py --browser leboncoin=playwright,ebay=http
+
+# Comme avant : aucun navigateur, tout en HTTP
+python ps5_deal_finder.py --browser http
 ```
 
 ## 3. Config
@@ -56,6 +73,9 @@ Tout est en haut du fichier `ps5_deal_finder.py`, dans le dictionnaire `CONFIG` 
 | `min_price` | `180` | prix plancher : en dessous = jeu/accessoire/arnaque |
 | `require_games` | `True` | n'afficher que les lots avec jeux |
 | `min_games` | `1` | nombre de jeux minimum |
+| `games_strict_sources` | `["leboncoin", "ebay"]` | sources filtrées sur les jeux d'après le texte de la recherche (titre + description) |
+| `photo_check` | `True` | les autres (Vinted) : jeux cherchés dans la description puis sur les photos (OCR), voir § 4 |
+| `photo_max_images` | `4` | photos lues par annonce |
 | `require_controller` | `False` | exiger 2 manettes |
 | `require_working` | `True` | virer "en panne / HS / pour pièces" |
 | `min_score` | `0` | 0 = tout, 70 = uniquement les bons plans |
@@ -85,8 +105,44 @@ Tout est en haut du fichier `ps5_deal_finder.py`, dans le dictionnaire `CONFIG` 
 | `proxy` | `""` | proxy optionnel (aussi `--proxy` / `PS5_PROXY`) |
 | `max_retries`, `backoff_base` | 2 / 4 s | essais et attente après un 403/429 |
 | `cooldown_base`, `cooldown_max` | 900 / 21600 s | pause d'une source bloquée |
+| `browser` | `{"leboncoin": "playwright", "ebay": "selenium"}` | moteur par source : `playwright`, `selenium` ou `http` (sans navigateur). Aussi `--browser` |
+| `browser_channel` | `"msedge"` | navigateur installé à piloter : `msedge` (toujours là sous Windows) ou `chrome` |
+| `browser_profile_dir` | `browser_profiles` | un profil de navigateur par source, à côté de `session_state.json` (cookies gardés ; le supprimer repart de zéro) |
+| `browser_delay` | `(3.0, 7.0)` | pause entre deux pages ouvertes dans une même fenêtre (secondes) |
+| `captcha_wait` | `180` | secondes laissées pour résoudre à la main un captcha affiché dans la fenêtre |
 
 Les options CLI (`--max-price`, `--no-games`, `--sources`, …) écrasent la config.
+
+### Navigateur visible et sources en parallèle
+
+Leboncoin et eBay passent par un **vrai navigateur, fenêtre visible** (le Edge installé, piloté
+par Playwright ou Selenium), Vinted reste en HTTP (son API répond bien). Les trois sources tournent
+**en même temps**, chacune dans son thread et, pour Leboncoin et eBay, dans sa fenêtre ; chacune
+garde son propre rythme, donc aucun site ne reçoit plus de requêtes qu'avant. La vérification des
+liens du CSV est elle aussi faite source par source en parallèle.
+
+- **Leboncoin** : la fenêtre ouvre la page de recherche du site, puis la recherche est envoyée à
+  l'API du site **depuis cette page** (`fetch`, avec ses cookies et la clé publique du site web).
+  Pourquoi pas lire la page directement : depuis la nouvelle version du site, la page de résultats
+  (`__NEXT_DATA__`) ne contient plus les descriptions, indispensables pour compter les jeux ; l'API
+  les renvoie. La vérification d'un lien lit l'API de l'annonce de la même façon.
+- **eBay** : la page de résultats est ouverte et lue. eBay a changé de mise en page (cartes
+  `li.s-card`, plus de `li.s-item`) ; la lecture s'arrête au bandeau « Résultats correspondant à
+  moins de mots » : la suite, ce sont des PS4/PS3 et des vendeurs étrangers. Quand tous les
+  résultats tiennent sur la 1re page, la 2e n'est pas demandée.
+- **Captcha** : il s'affiche dans la fenêtre. Le script l'annonce (« résous le captcha s'il y en a
+  un ») et attend `captcha_wait` secondes que tu le fasses ; sinon la source est mise en pause
+  comme après un refus HTTP.
+- **Profil persistant** (`browser_profiles/<source>`) : les cookies anti-bot restent d'une passe à
+  l'autre, comme pour un visiteur habituel. Ne pas ouvrir ce profil dans un autre Edge pendant
+  une passe. Le dossier est ignoré par git.
+- **Ctrl+C** arrête chaque source après sa requête en cours et ferme les fenêtres ; pendant la
+  vérification, ce qui est déjà vérifié est enregistré.
+- Moteur absent → l'autre, puis HTTP. `--browser http` = l'ancien fonctionnement sans navigateur.
+
+Un vrai navigateur exécute le JavaScript anti-bot (DataDome chez Leboncoin, Akamai chez eBay) et
+permet de résoudre un captcha, mais il ne rend pas une IP déjà mal notée fréquentable : le 18/11,
+eBay répondait 403 à cette IP même dans Edge (voir § 8).
 
 ### Localisation
 
@@ -122,8 +178,8 @@ export EBAY_CLIENT_ID=xxxx EBAY_CLIENT_SECRET=yyyy
 python ps5_deal_finder.py
 ```
 
-Sans identifiants, le script bascule sur le scraping HTML de `ebay.fr`
-(peut renvoyer 403 selon l'IP).
+Sans identifiants, le script lit les pages de recherche de `ebay.fr` dans le navigateur (ou en
+HTTP avec `--browser ebay=http`) ; eBay peut répondre 403 selon l'IP, navigateur compris.
 
 ## 4. Comment les annonces sont filtrées
 
@@ -134,10 +190,35 @@ Sans identifiants, le script bascule sur le scraping HTML de `ebay.fr`
    et des échanges/trocs.
 4. **Doit fonctionner** : rejet de "panne", "HS", "pour pièces", "carte mère à changer"…
 5. **Budget** : `prix + livraison <= budget_max`.
-6. **Jeux** : comptage dans le titre + la description (`"3 jeux"`, noms de jeux connus).
+6. **Jeux** : comptage dans le titre + la description (`"3 jeux"`, `"6 giochi"`, `"3 Spiele"`,
+   noms de jeux connus). « sans jeux », « jeux en option », « ohne Spiele »… ne comptent pas.
 7. **Score 0–100** : prix vs budget, jeux inclus, 2ᵉ manette, modèle (Slim/Digital/lecteur),
    port offert. Un prix anormalement bas (< 80 % du prix plancher) est signalé
    « prix suspect, à vérifier ».
+
+### Vinted : jeux lus dans la description et sur les photos
+
+La recherche Vinted ne donne que le titre (« Ps5 », « PlayStation 5 slim ») : impossible d'y voir
+les jeux. Une annonce Vinted sans jeu dans son titre entre donc dans le CSV, puis, à la
+vérification de son lien (la page est déjà téléchargée) :
+
+1. sa **description** est lue (mêmes règles qu'au point 6) ;
+2. si elle ne cite pas de jeu, ses **4 premières photos** passent dans un OCR local (RapidOCR,
+   hors ligne, sur le processeur, ~0,6 s par photo). Un boîtier de jeu se reconnaît à son bandeau
+   « PS5 » / « PS4 », à sa pastille PEGI 12/16/18 et à son titre. La boîte de la console porte aussi
+   le bandeau : il n'est compté qu'au-delà ;
+3. **aucun jeu** → la ligne quitte le CSV (« retirée(s) car sans jeux ») ; sinon la colonne `jeux`
+   et le score sont mis à jour, et `jeux_vus` dit d'où ils viennent
+   (`photos : elden ring, hitman`, `description`).
+
+Le résultat est gardé 30 jours par annonce dans `session_state.json` : une annonce n'est lue qu'une
+fois, et une annonce sans jeux qui réapparaît dans une recherche est écartée sans relecture. Photos
+illisibles → la ligne reste et sera relue après `verify_retry_hours`. Seul le verdict (nombre de
+jeux, titres reconnus) est gardé, jamais le texte lu sur les photos.
+
+Limites : un jeu dont ni la boîte ni la pastille ne sont lisibles (photo floue, de loin, jeux
+dématérialisés) n'est pas vu ; le texte d'un écran filmé n'est pas compté. Un lot de jeux **sans
+console** passe ce contrôle (il y a des jeux) : ce sont les filtres du titre qui doivent l'écarter.
 
 ## 5. Sortie
 
@@ -151,8 +232,9 @@ BON     520€     520€    3 slim    leboncoin  PS5 Slim
 les nouvelles sont affichées).
 
 Le script est un seul fichier, découpé en 10 parties numérotées (plan en tête de
-`ps5_deal_finder.py`) : CONFIG, mots-clés, HTTP, localisation, filtres, sources, CSV,
-vérification des liens, affichage, lancement. Les réglages sont tous dans `CONFIG`.
+`ps5_deal_finder.py`) : CONFIG, mots-clés, HTTP + parallèle + navigateur, localisation, filtres,
+sources, CSV, vérification des liens (et jeux sur les photos), affichage, lancement. Les réglages sont tous
+dans `CONFIG`.
 
 ### Le CSV : dédoublonnage et liens vérifiés
 
@@ -161,7 +243,8 @@ Le CSV n'est plus complété « en aveugle » : à chaque passe il est relu, fus
 de l'antivirus est réessayé). Il reçoit **toutes** les annonces de la passe, pas seulement celles
 affichées comme nouvelles dans le terminal : les déjà vues y sont rafraîchies.
 
-Colonnes ajoutées : `distance_km` (distance au centre `location`, Leboncoin), `vendeur`
+Colonnes ajoutées : `jeux_vus` (d'où vient le nombre de jeux d'une annonce Vinted : description,
+photos), `distance_km` (distance au centre `location`, Leboncoin), `vendeur`
 (identifiant du vendeur), `statut`, `motif` (pourquoi ce statut),
 `verifie_le`, `echecs`, `en_ligne_le` (dernière fois que l'annonce a été vue en ligne, en recherche
 ou à la vérification). `vu_le` est la date de **première** apparition de l'annonce.
@@ -188,7 +271,9 @@ ou à la vérification). `vu_le` est la date de **première** apparition de l'an
      - **Vinted** : la page est lue jusqu'à l'état de l'annonce (`"is_closed"`, à ~1,5 Mo du début).
        Une annonce **vendue** répond HTTP 200 avec une page normale : seul cet état le dit
        (motif `vendu`). `404` = `mort` ; une annonce réservée reste `ok` (motif `réservé`) ;
-     - **eBay** : HTTP + titre + bandeau « annonce terminée ».
+     - **eBay** : page de l'annonce (dans le navigateur, ou en HTTP) : titre + bandeau « annonce
+       terminée ». La page d'erreur d'eBay (« Something went wrong », 403) est un refus, pas une
+       annonce morte.
   3. résultat :
      - `ok` : l'annonce est en ligne ;
      - `mort` : HTTP **404/410/451**, page « Annonce introuvable », annonce vendue ou retirée,
@@ -213,7 +298,8 @@ ou à la vérification). `vu_le` est la date de **première** apparition de l'an
   - **prix passé au-dessus du budget** (Leboncoin) → retirée tout de suite ;
   - **plus vue en ligne depuis `stale_days` jours** (7) alors qu'elle est `incertain`/`mort` : la
     source refuse la vérification (eBay depuis une IP bloquée) ou la page reste illisible.
-    Une ligne `ok` n'est jamais retirée sur ce critère : elle est d'abord revérifiée.
+    Une ligne `ok` n'est jamais retirée sur ce critère : elle est d'abord revérifiée ;
+  - **Vinted sans jeux** d'après sa description et ses photos (§ 4).
 
   Une annonce retirée à tort qui réapparaît dans une recherche est de toute façon remise dans le CSV.
   `--verify-all` ignore les délais et les pauses, et vérifie tout de suite.
@@ -296,7 +382,14 @@ Sites sans repo public fiable mais intéressants à la main :
 
 ## 7. Anti-fingerprint : ce que ça fait vraiment
 
-Le script utilise **`curl_cffi`** avec les alias de profils maintenus par la lib
+Depuis le 18/11/2026, Leboncoin et eBay passent par défaut dans un **vrai navigateur** (Edge
+piloté par Playwright ou Selenium, § 3) : empreinte TLS/HTTP2, JavaScript, canvas, polices… sont
+celles d'Edge, et un captcha peut être résolu à la main dans la fenêtre. Seuls les réglages
+d'automatisation visibles sont retirés (bandeau « contrôlé par un logiciel de test »,
+`navigator.webdriver`) ; ce n'est pas un navigateur furtif. Le tableau ci-dessous décrit le mode
+HTTP, toujours utilisé par Vinted et par `--browser http`.
+
+Le mode HTTP utilise **`curl_cffi`** avec les alias de profils maintenus par la lib
 (`chrome`, `edge`, `safari`, `firefox`, `chrome_android`, `safari_ios`). Concrètement :
 
 | Couche | Géré ? | Détail |
@@ -314,14 +407,13 @@ Le script utilise **`curl_cffi`** avec les alias de profils maintenus par la lib
 | Proxy | ✅ | `--proxy http://user:pass@hote:port` ou variable `PS5_PROXY` |
 | Cookies de session | ✅ | Vinted : `access_token_web` + `anon_id` + CSRF récupérés sur la page d'accueil (seulement si absents) |
 | IP / réputation ASN | ❌ | hors scope : c'est le facteur n°1 de DataDome (d'où le 403 en VPS) |
-| JS challenge / captcha | ❌ | curl_cffi n'exécute pas de JavaScript → pas de résolution DataDome |
+| JS challenge / captcha | ❌ | curl_cffi n'exécute pas de JavaScript → pas de résolution DataDome (le mode navigateur, lui, l'exécute) |
 | Canvas / WebGL / audio / fonts / timezone | ➖ | sans objet : il n'y a pas de navigateur, donc pas d'empreinte à manipuler |
 
 Autrement dit : c'est le **standard moderne pour du scraping HTTP** (le niveau qui compte
-réellement pour Cloudflare/DataDome), mais ce n'est **pas** du navigateur furtif.
-Si un jour un captcha tombe, la rotation de profils ne le résoudra pas : il faut une
-IP résidentielle, un solveur, ou un vrai navigateur (Playwright + `patchright`/`camoufox`,
-ou un service type Scrapfly/Oxylabs).
+réellement pour Cloudflare/DataDome). Si un captcha tombe, la rotation de profils ne le résoudra
+pas : c'est ce que le mode navigateur apporte (captcha résolu à la main dans la fenêtre). Une IP
+mal notée reste mal notée dans les deux modes.
 
 Cas particulier Leboncoin : l'API attend le User-Agent de l'app mobile
 (`LBC;Android;...`), donc on combine un profil TLS mobile avec ce UA. C'est exactement
@@ -336,7 +428,10 @@ mais c'est l'UA + l'IP + les cookies que DataDome score ici.
   attends un peu, ou passe par un proxy résidentiel.
 - **Vinted** : nécessite le cookie de session (`access_token_web`) récupéré automatiquement
   sur la page d'accueil ; usage modéré sinon challenge.
-- **eBay** : le HTML est de plus en plus bloqué → API officielle recommandée.
+- **eBay** : protégé par Akamai. Le 18/11/2026, depuis l'IP de test (déjà refusée plusieurs fois
+  en HTTP), la 1re page de recherche est passée dans Edge, puis les pages suivantes ont reçu une
+  page d'erreur 403 au bout d'une dizaine de pages en 5 minutes. Le script s'arrête au 1er refus et
+  met eBay en pause (15 min, doublée à chaque fois) → API officielle recommandée.
 - Le script temporise entre les requêtes (1–2,5 s par défaut). **Ne baisse pas
   `request_delay`** et ne lance pas 50 requêtes/minute : c'est le meilleur moyen de te faire
   bloquer (et c'est contraire aux CGU).

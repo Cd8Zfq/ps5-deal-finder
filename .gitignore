@@ -8,6 +8,7 @@ session_state.json
 seen.json
 ps5_deal_finder.lock
 *.tmp
+browser_profiles/
 
 # Données récupérées (annonces, identifiants de vendeurs) et sauvegardes
 *.csv

@@ -7,15 +7,19 @@ PS5 Deal Finder : PS5 d'occasion sous un budget, jeux inclus (Leboncoin, Vinted,
     python ps5_deal_finder.py --watch 300              # en boucle, alerte sur les nouvelles annonces
     python ps5_deal_finder.py --location Bordeaux --radius 30
     python ps5_deal_finder.py --verify-only            # nettoie le CSV sans scraper
+    python ps5_deal_finder.py --browser http           # sans navigateur (curl_cffi seul)
+
+Leboncoin et eBay passent par un vrai navigateur visible (Playwright ou Selenium), les sources
+tournent en parallèle, chacune dans son thread et sa fenêtre.
 
 Réglages : le bloc CONFIG ci-dessous (les options de la ligne de commande l'emportent).
 
 Plan du fichier :
     1. CONFIG                     6. Sources (Leboncoin, Vinted, eBay)
     2. Mots-clés de détection     7. CSV : lecture, fusion sans doublon, écriture
-    3. HTTP anti-blocage          8. Vérification des liens + nettoyage du CSV
-    4. Localisation               9. Affichage
-    5. Annonces : texte, filtres, score     10. Lancement (passe, --watch, options)
+    3. HTTP anti-blocage, parallèle, navigateur (Playwright / Selenium)
+    4. Localisation               8. Vérification des liens, jeux sur les photos, nettoyage du CSV
+    5. Annonces : texte, filtres, score     9. Affichage     10. Lancement (passe, --watch, options)
 
 Usage personnel uniquement : respecter les CGU des sites et garder un faible débit.
 """
@@ -24,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import html
 import json
 import math
 import os
@@ -31,13 +36,14 @@ import random
 import re
 import secrets
 import sys
+import threading
 import time
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable
-from urllib.parse import unquote
+from typing import Any, Callable, Iterable
+from urllib.parse import unquote, urlencode, urlsplit
 
 # =============================================================================
 #  1. CONFIG  --  c'est ici que tu règles tout
@@ -50,7 +56,12 @@ CONFIG: dict[str, Any] = {
 
     # ---------- Contenu du lot ----------
     "require_games": True,      # n'afficher que les lots avec au moins `min_games` jeu(x)
-    "games_strict_sources": ["leboncoin", "ebay"],  # Vinted = titres courts, on ne filtre pas dessus
+    "games_strict_sources": ["leboncoin", "ebay"],  # jeux cherchés dans le titre + la description de la recherche
+    # Ailleurs (Vinted : titre court, pas de description dans la recherche), les jeux sont cherchés
+    # à la vérification du lien : description de l'annonce, puis texte lu sur ses photos par un OCR
+    # local (bandeaux « PS5 » des boîtiers, pastilles PEGI, titres). Aucun jeu -> retirée du CSV.
+    "photo_check": True,
+    "photo_max_images": 4,      # photos lues par annonce (les premières)
     "min_games": 1,
     "require_controller": False,  # exiger une 2e manette
     "require_working": True,    # virer "en panne / HS / pour pièces / ne s'allume pas"
@@ -109,7 +120,18 @@ CONFIG: dict[str, Any] = {
     "cooldown_base": 900,         # source bloquée -> pause 15 min, doublée à chaque blocage...
     "cooldown_max": 21600,        # ... plafonnée à 6 h
     "watch_jitter": 0.2,          # --watch : intervalle +/- 20 %
-    "lbc_app_version": "101.44.0",
+    "lbc_app_version": "101.44.0",  # mode "http" de Leboncoin (API de l'app mobile)
+
+    # ---------- Navigateur visible (Leboncoin, eBay) ----------
+    # Moteur par source : "playwright", "selenium" ou "http" (curl_cffi, sans navigateur). Un vrai
+    # navigateur exécute le JavaScript anti-bot (DataDome, Akamai) et affiche un captcha à résoudre
+    # à la main si besoin. Les sources tournent en parallèle, chacune dans sa fenêtre. Moteur absent
+    # -> l'autre, sinon "http". Aussi --browser.
+    "browser": {"leboncoin": "playwright", "ebay": "selenium"},
+    "browser_channel": "msedge",  # navigateur installé : "msedge" (toujours là sous Windows) | "chrome"
+    "browser_profile_dir": "browser_profiles",  # un profil par source : cookies gardés d'une passe à l'autre
+    "browser_delay": (3.0, 7.0),  # pause entre deux pages ouvertes dans une fenêtre (secondes)
+    "captcha_wait": 180,          # secondes laissées pour résoudre un captcha dans la fenêtre
 
     # ---------- Fichiers ----------
     "state_file": "seen.json",    # annonces déjà vues (seules les nouvelles sont affichées)
@@ -149,6 +171,24 @@ TRADE_RE = re.compile(r"\b(echange|échange|troc|contre\s+(une\s+)?ps5|swapp?)\b
 
 # Un lot "avec jeux"
 GAMES_RE = re.compile(r"\b(jeux?|games?|ludotheque|bundle|lot)\b")
+
+# "jeux" dans les langues des annonces Vinted (it, es, de, pt, nl). Après un nombre, tout est
+# sûr (« 1 juego », « 3 Spiele ») ; seul, le singulier peut être un verbe (« ya no juego »,
+# « non gioco più », « da ich nicht mehr spiele ») : on n'y garde que les pluriels sans ambiguïté.
+GAME_WORDS = r"jeux?|games?|giochi|gioco|juegos?|spiele?n?|jogos?|spellen|spel"
+GAME_WORDS_ALONE = r"jeux?|games?|giochi|juegos|jogos|spellen|(?:\+|inkl\w*\.?|mit)\s*spielen?"
+
+# Pas de jeu dans le lot : "sans jeux", "jeux en option", "ohne Spiele", "sin juegos"...,
+# ou le mot désigne autre chose : "console de jeux", "game console", "idéale pour les jeux",
+# "giochi in formato digitale" (explication de l'édition Digital), "prête pour GTA 6".
+NO_GAMES_RE = re.compile(
+    rf"\b(sans|pas\s+de|aucuns?|ohne|keine|sin|senza|nessun|no|without|zonder|sem)\s+(\w+\s+)?({GAME_WORDS})\b"
+    rf"|\b({GAME_WORDS})\s+(non\s+inclus|en\s+option|vendus?\s+separement|a\s+part|not\s+included)\b"
+    rf"|\bconsoles?\s+(de|pour)\s+jeux(\s+videos?)?\b|\b(game|gaming|video\s*game)\s+consoles?\b"
+    rf"|\b(pour|per|para|for|fur|zum)\s+(les\s+|i\s+|los\s+|the\s+)?({GAME_WORDS})\b"
+    rf"|\b({GAME_WORDS})\s+(in\s+formato\s+|en\s+formato\s+)?(digitali?|digitales?|dematerialises?|numeriques?)\b"
+    rf"|\b(pour|per|para|for|fur)\s+gta(\s*(6|vi))?\b"
+)
 
 # Manette(s) supplémentaire(s)
 CONTROLLER_RE = re.compile(r"\b(manettes?|dualsense|dual\s*sense|controleurs?|controllers?)\b")
@@ -201,11 +241,21 @@ KNOWN_GAMES = re.compile(
     r"ratchet|returnal|demon'?s\s*souls|ghost\s*of|the\s*last\s*of\s*us|"
     r"uncharted|far\s*cry|resident\s*evil|cyberpunk|diablo|final\s*fantasy|"
     r"star\s*wars|lego|sonic|crash|it\s*takes\s*two|split\s*fiction|"
-    r"wrc|f1\s*2[0-9]|pga|ufc|wwe|borderlands|doom|death\s*stranding)\b"
+    r"wrc|f1\s*2[0-9]|pga|ufc|wwe|borderlands|doom|death\s*stranding|black\s*ops|modern\s*warfare|"
+    r"hitman|metal\s*gear|batman|wolverine|red\s*dead|stellar\s*blade|black\s*myth|watch\s*dogs|"
+    r"dying\s*light|yakuza|like\s*a\s*dragon|battlefield)\b"
 )
 
+# Texte lu sur les photos (OCR). Bandeau « PS5 » / « PS4 » d'un boîtier de jeu, tel que l'OCR
+# le déforme (« BPSS », « 2s5 », « PSs »...) ; texte d'une boîte de console ou de manette ;
+# pastilles PEGI/USK des jeux (la boîte de la console porte « 3 » ou « 6 », pas comptés).
+PHOTO_BAND_RE = re.compile(r"[abl]?(?:2[s$][s5]?|pr?s[s5]?|ps[45]|sse?f?)")
+PHOTO_BOX_RE = re.compile(r"sony|playstation|digital\s*edition|edition\s*numerique|cfi-|825\s*g|hdr|disc-?free")
+PHOTO_RATINGS = {"12", "16", "18"}
+
 # =============================================================================
-#  3. HTTP anti-blocage (curl_cffi = empreinte de navigateur ; sinon requests)
+#  3. HTTP anti-blocage (curl_cffi = empreinte de navigateur ; sinon requests),
+#     exécution en parallèle, navigateur visible (Playwright / Selenium)
 # =============================================================================
 try:
     from curl_cffi import requests as _curl_requests  # type: ignore
@@ -357,6 +407,7 @@ class StateStore:
     def __init__(self, path: str):
         self.path = Path(path)
         self.data: dict[str, dict[str, Any]] = {}
+        self.lock = threading.RLock()  # les sources tournent en parallèle et sauvegardent chacune
         if self.path.exists():
             try:
                 loaded = json.loads(self.path.read_text(encoding="utf-8"))
@@ -372,10 +423,16 @@ class StateStore:
         return st
 
     def save(self) -> None:
-        try:
-            write_json(self.path, self.data)
-        except Exception as e:
-            print(f"  [!] État de session non sauvegardé: {e}", file=sys.stderr)
+        with self.lock:
+            for attempt in range(3):
+                try:
+                    write_json(self.path, self.data)
+                    return
+                except RuntimeError:  # un autre thread modifiait l'état pendant l'écriture : on refait
+                    time.sleep(0.05 * (attempt + 1))
+                except Exception as e:
+                    print(f"  [!] État de session non sauvegardé: {e}", file=sys.stderr)
+                    return
 
     def cooldown_left(self, name: str) -> float:
         return max(0.0, float(self.src(name).get("cooldown_until") or 0) - time.time())
@@ -528,10 +585,10 @@ class Client:
             try:
                 r = self.session.request(method, url, **kw)
             except Exception as e:
-                if attempt >= 1:
+                if attempt >= 1 or STOP.is_set():
                     raise SourceError(f"réseau: {e}") from e
                 attempt += 1
-                time.sleep(self._backoff(None, attempt))
+                pause(self._backoff(None, attempt))
                 continue
 
             challenge = self._is_challenge(r)
@@ -544,7 +601,9 @@ class Client:
             wait = self._backoff(r, attempt)
             print(f"  [!] {self.source}: {what} -> pause {wait:.0f}s puis nouvelle identité ({attempt}/{max_retries})",
                   file=sys.stderr)
-            time.sleep(wait)
+            pause(wait)
+            if STOP.is_set():
+                raise SourceError("arrêt demandé (Ctrl+C)")
             self.rotate()
             if on_rotate:
                 on_rotate(self)
@@ -556,7 +615,7 @@ def source_failed(source: str, e: SourceError, store: StateStore, cfg: dict[str,
         return
     wait = store.strike(source, cfg)
     print(
-        f"  [!] {source}: {e} malgré les nouvelles identités -> source en pause ~{wait / 60:.0f} min.\n"
+        f"  [!] {source}: {e} malgré les nouveaux essais -> source en pause ~{wait / 60:.0f} min.\n"
         "      C'est l'IP qui est scorée, pas l'empreinte : insister aggrave le score. "
         "Attends, change d'IP, ou passe un proxy résidentiel (--proxy).",
         file=sys.stderr,
@@ -575,7 +634,310 @@ def polite_sleep(lo: float | None = None, hi: float | None = None) -> None:
     t = random.uniform(a if lo is None else lo, b if hi is None else hi)
     if lo is None and random.random() < CONFIG.get("long_pause_chance", 0.0):
         t += random.uniform(3.0, 8.0)
-    time.sleep(t)
+    pause(t)
+
+
+def first_line(e: BaseException) -> str:
+    """Première ligne utile d'une erreur (celles de Playwright/Selenium font 30 lignes)."""
+    text = str(e.__cause__ or e)
+    return next((ln.strip() for ln in text.splitlines() if ln.strip()), e.__class__.__name__)[:160]
+
+
+# ---------- Exécution en parallèle : une source par thread ----------
+STOP = threading.Event()  # levé par Ctrl+C : chaque source s'arrête après sa requête en cours
+
+
+def pause(seconds: float) -> None:
+    """time.sleep qu'un Ctrl+C interrompt (STOP) : les threads des sources ne traînent pas."""
+    if seconds > 0:
+        STOP.wait(seconds)
+
+
+def run_parallel(jobs: dict[str, Callable[[], Any]]) -> dict[str, Any]:
+    """Lance chaque tâche dans son thread et attend la fin de toutes -> {nom: résultat}.
+
+    Une tâche qui plante est signalée sans arrêter les autres. Ctrl+C : STOP est levé, on
+    attend que chaque tâche finisse sa requête en cours (et ferme son navigateur), puis le
+    KeyboardInterrupt remonte comme avant.
+    """
+    STOP.clear()
+    results: dict[str, Any] = {}
+
+    def runner(name: str, job: Callable[[], Any]) -> None:
+        try:
+            results[name] = job()
+        except Exception as e:  # une source cassée ne doit pas faire perdre les autres
+            print(f"  [!] {name}: erreur inattendue: {e!r}", file=sys.stderr)
+
+    threads = [threading.Thread(target=runner, args=(name, job), name=name, daemon=True)
+               for name, job in jobs.items()]
+    for t in threads:
+        t.start()
+    try:
+        for t in threads:
+            while t.is_alive():
+                t.join(0.5)  # par petits bouts : un join() sans délai ignore Ctrl+C sous Windows
+    except KeyboardInterrupt:
+        STOP.set()
+        for t in threads:
+            t.join(60)
+        raise
+    return results
+
+
+# ---------- Navigateur visible : Playwright ou Selenium ----------
+BROWSER_ENGINES = ("playwright", "selenium")
+BROWSER_SOURCES = ("leboncoin", "ebay")  # Vinted reste en HTTP : son API répond bien
+BROWSER_ARGS = ["--disable-blink-features=AutomationControlled", "--lang=fr-FR", "--window-size=1280,900"]
+_ENGINE_NOTED: set[str] = set()
+
+# fetch() lancé depuis la page du site : ses cookies, son empreinte TLS, ses en-têtes.
+FETCH_JS = """async (a) => {
+  const r = await fetch(a.url, {method: a.method, headers: a.headers, body: a.body, credentials: "include"});
+  const headers = {};
+  r.headers.forEach((v, k) => { headers[k] = v; });
+  return {status: r.status, url: r.url, headers: headers, text: await r.text()};
+}"""
+
+
+def browser_engine(source: str, cfg: dict[str, Any]) -> str:
+    """Moteur d'une source : celui de `browser` s'il est installé, sinon l'autre, sinon "http"."""
+    wanted = str((cfg.get("browser") or {}).get(source) or "http").lower()
+    if source not in BROWSER_SOURCES or wanted not in BROWSER_ENGINES:
+        return "http"
+    import importlib.util
+
+    note = source not in _ENGINE_NOTED
+    _ENGINE_NOTED.add(source)
+    for engine in (wanted, *(e for e in BROWSER_ENGINES if e != wanted)):
+        if importlib.util.find_spec(engine):
+            if engine != wanted and note:
+                print(f"  [!] {source}: {wanted} n'est pas installé, {engine} à la place"
+                      f"  (pip install -r requirements.txt)", file=sys.stderr)
+            return engine
+    if note:
+        print(f"  [!] {source}: ni Playwright ni Selenium installés -> sans navigateur"
+              "  (pip install -r requirements.txt)", file=sys.stderr)
+    return "http"
+
+
+@dataclass
+class PageResponse:
+    """Page ou réponse lue dans le navigateur, avec ce que le reste du code attend d'une
+    réponse HTTP (status_code, url, headers, text, json, iter_content)."""
+
+    status_code: int
+    url: str
+    text: str
+    headers: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def content(self) -> bytes:
+        return self.text.encode("utf-8", "replace")
+
+    def json(self) -> Any:
+        return json.loads(self.text)
+
+    def iter_content(self, size: int = 65536) -> Iterable[bytes]:
+        data = self.content
+        return (data[i:i + size] for i in range(0, len(data), size))
+
+    def close(self) -> None:
+        pass
+
+
+def _page_status(page_html: str) -> int:
+    """Selenium ne donne pas le code HTTP : 403 pour une page de refus (challenge anti-bot,
+    page d'erreur Akamai d'eBay « Something went wrong »), sinon 200."""
+    head = page_html[:6000].lower()
+    refused = any(m in head for m in CHALLENGE_MARKERS) or 'id="error-info"' in head
+    return 403 if refused or "<title>error page" in head else 200
+
+
+class Browser:
+    """Navigateur visible (Edge ou Chrome installé) piloté par Playwright ou Selenium.
+
+    Un profil persistant par source (`browser_profile_dir`) : les cookies anti-bot (DataDome,
+    Akamai) restent d'une passe à l'autre, comme pour un visiteur régulier. Même interface
+    que `Client` (request, cookie, rotate, close) :
+    - GET : la page est ouverte dans la fenêtre (vraie navigation, JavaScript exécuté) ;
+    - POST ou `xhr=True` : fetch() lancé depuis la page du site, avec ses cookies.
+    Un challenge s'affiche dans la fenêtre : on attend qu'il passe (le JavaScript du site le
+    résout souvent seul, sinon c'est un captcha à faire à la main, `captcha_wait` secondes).
+    S'utilise dans le thread qui l'a ouvert (Playwright l'exige).
+    """
+
+    def __init__(self, source: str, cfg: dict[str, Any], engine: str, home: str):
+        self.source, self.cfg, self.engine, self.home = source, cfg, engine, home
+        self.page: Any = None    # Playwright
+        self.driver: Any = None  # Selenium
+        self._pw: Any = None
+        self._ctx: Any = None
+        self.next_at = 0.0
+        profile = Path(cfg["session_file"]).with_name(cfg.get("browser_profile_dir") or "browser_profiles") / source
+        try:
+            profile.mkdir(parents=True, exist_ok=True)
+            if engine == "playwright":
+                self._open_playwright(profile.resolve())
+            else:
+                self._open_selenium(profile.resolve())
+        except Exception as e:
+            self.close()
+            raise SourceError(f"navigateur {engine} impossible à lancer : {first_line(e)}") from e
+
+    def _proxy(self) -> tuple[str, str, str]:
+        p = urlsplit((self.cfg.get("proxy") or "").strip())
+        if not p.hostname:
+            return "", "", ""
+        server = f"{p.scheme or 'http'}://{p.hostname}" + (f":{p.port}" if p.port else "")
+        return server, unquote(p.username or ""), unquote(p.password or "")
+
+    def _open_playwright(self, profile: Path) -> None:
+        from playwright.sync_api import sync_playwright  # type: ignore
+
+        kw: dict[str, Any] = {}
+        server, user, password = self._proxy()
+        if server:
+            kw["proxy"] = {"server": server, **({"username": user, "password": password} if user else {})}
+        self._pw = sync_playwright().start()
+        self._ctx = self._pw.chromium.launch_persistent_context(
+            str(profile), channel=self.cfg.get("browser_channel") or "msedge", headless=False,
+            ignore_default_args=["--enable-automation"], args=BROWSER_ARGS, locale="fr-FR",
+            no_viewport=True, **kw)
+        self._ctx.set_default_timeout(float(self.cfg["timeout"]) * 1000)
+        self.page = self._ctx.pages[0] if self._ctx.pages else self._ctx.new_page()
+
+    def _open_selenium(self, profile: Path) -> None:
+        from selenium import webdriver  # type: ignore
+
+        chrome = (self.cfg.get("browser_channel") or "msedge") == "chrome"
+        opts = webdriver.ChromeOptions() if chrome else webdriver.EdgeOptions()
+        for arg in BROWSER_ARGS + [f"--user-data-dir={profile}"]:
+            opts.add_argument(arg)
+        server, user, _ = self._proxy()
+        if server:
+            opts.add_argument(f"--proxy-server={server}")
+            if user:
+                print(f"  [!] {self.source}: Selenium ne passe pas l'identifiant du proxy : utilise Playwright",
+                      file=sys.stderr)
+        opts.add_experimental_option("excludeSwitches", ["enable-automation"])
+        opts.add_experimental_option("useAutomationExtension", False)
+        self.driver = (webdriver.Chrome if chrome else webdriver.Edge)(options=opts)
+        self.driver.set_page_load_timeout(float(self.cfg["timeout"]))
+        self.driver.set_script_timeout(float(self.cfg["timeout"]))
+
+    def _url(self) -> str:
+        return self.page.url if self.page is not None else self.driver.current_url
+
+    def _html(self) -> str:
+        return self.page.content() if self.page is not None else self.driver.page_source
+
+    def _goto(self, url: str) -> PageResponse:
+        pause(self.next_at - time.time())
+        try:
+            if self.page is not None:
+                r = self.page.goto(url, wait_until="domcontentloaded")
+                page_html, status = self.page.content(), (r.status if r else 0)
+            else:
+                self.driver.get(url)
+                page_html, status = self.driver.page_source, 0
+            # Code HTTP de Playwright ; sans code (Selenium) ou 200 avec une page de refus : d'après la page.
+            if status < 400:
+                status = _page_status(page_html)
+            return PageResponse(status, self._url(), page_html)
+        finally:
+            lo, hi = self.cfg.get("browser_delay") or (3.0, 7.0)
+            self.next_at = time.time() + random.uniform(float(lo), float(hi))
+
+    def _fetch(self, method: str, url: str, headers: dict[str, str], body: str | None) -> PageResponse:
+        if urlsplit(self._url()).hostname != urlsplit(self.home).hostname:
+            self._goto(self.home)  # fetch() doit partir d'une page du site (cookies, CORS)
+        arg = {"url": url, "method": method, "headers": headers, "body": body}
+        if self.page is not None:
+            res = self.page.evaluate(FETCH_JS, arg)
+        else:
+            res = self.driver.execute_script(f"return ({FETCH_JS})(arguments[0]);", arg)
+        res = res or {}
+        return PageResponse(int(res.get("status") or 0), str(res.get("url") or url), str(res.get("text") or ""),
+                            {str(k).lower(): str(v) for k, v in (res.get("headers") or {}).items()})
+
+    def open(self, url: str, xhr: bool = False, headers: dict[str, str] | None = None,
+             method: str = "GET", body: str | None = None) -> PageResponse:
+        """Page ouverte dans la fenêtre, ou fetch() depuis la page du site (`xhr`, POST)."""
+        if xhr or method != "GET" or body is not None:
+            return self._fetch(method, url, headers or {}, body)
+        return self._goto(url)
+
+    def request(self, method: str, url: str, *, retry_on=(403, 429), on_rotate=None, **kw) -> PageResponse:
+        """Comme Client.request (`params`, `json`, `headers`). Refus ou challenge : on attend
+        qu'il passe dans la fenêtre, une fois, puis SourceError(blocked=True)."""
+        if kw.get("params"):
+            url += ("&" if "?" in url else "?") + urlencode(kw["params"])
+        body = None if kw.get("json") is None else json.dumps(kw["json"])
+        xhr = bool(kw.get("xhr")) or method != "GET" or body is not None
+        for attempt in range(2):
+            try:
+                r = self.open(url, xhr=xhr, headers=kw.get("headers"), method=method, body=body)
+            except Exception as e:
+                raise SourceError(f"navigateur : {first_line(e)}") from e
+            challenge = Client._is_challenge(r)
+            if r.status_code not in retry_on and not challenge:
+                return r
+            # Une page d'erreur simple (eBay 403) ne se résout pas : inutile d'insister.
+            if attempt == 0 and (challenge or xhr) and self.solve(reload=xhr):
+                continue
+            what = f"HTTP {r.status_code}" + (" + challenge anti-bot" if challenge else "")
+            raise SourceError(f"{what} (navigateur {self.engine})", blocked=True)
+        raise SourceError("navigateur : refus")
+
+    def _shows_challenge(self) -> bool:
+        head, url = self._html()[:6000].lower(), self._url().lower()
+        return any(m in head or m in url for m in CHALLENGE_MARKERS)
+
+    def solve(self, reload: bool = True) -> bool:
+        """Après un refus : la page du site est rechargée (`reload`) ; si elle montre un
+        challenge, on attend qu'il disparaisse (captcha résolu à la main au besoin).
+        -> True si la voie est libre."""
+        try:
+            if reload:
+                r = self._goto(self.home)
+                if r.status_code < 400 and not Client._is_challenge(r):
+                    return True
+            wait = float(self.cfg.get("captcha_wait") or 0)
+            if wait <= 0 or not self._shows_challenge():
+                return False
+            print(f"  [!] {self.source} : vérification anti-bot dans la fenêtre du navigateur -> résous le"
+                  f" captcha s'il y en a un ({wait:.0f} s max)", file=sys.stderr)
+            end = time.time() + wait
+            while time.time() < end and not STOP.is_set():
+                pause(2.0)
+                if not self._shows_challenge():
+                    pause(random.uniform(1.0, 2.5))
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def rotate(self) -> None:
+        """Pas de nouvelle identité possible (c'est le profil du navigateur) : on recharge le
+        site et on laisse passer un éventuel challenge."""
+        self.solve(reload=True)
+
+    def cookie(self, name: str) -> str | None:
+        try:
+            jar = self._ctx.cookies() if self._ctx is not None else self.driver.get_cookies()
+        except Exception:
+            return None
+        return next((c.get("value") for c in jar if c.get("name") == name and c.get("value")), None)
+
+    def close(self) -> None:
+        for obj, method in ((self._ctx, "close"), (self._pw, "stop"), (self.driver, "quit")):
+            if obj is not None:
+                try:
+                    getattr(obj, method)()
+                except Exception:
+                    pass
+        self._ctx = self._pw = self.driver = self.page = None
 
 
 # =============================================================================
@@ -743,11 +1105,12 @@ def find_broken(text: str):
 def detect_games(text: str) -> int:
     """Nombre de jeux détectés (approximatif)."""
     t = PS5_RE.sub(" ", norm(text))  # sinon "PS5 jeux" = "5 jeux"
+    t = NO_GAMES_RE.sub(" ", t)       # "vendue sans jeux" ne compte pas
     n = 0
-    for m in re.finditer(r"(?<![\w.,])(\d{1,2})\s*(?:jeux|games|jeu|game)\b", t):
+    for m in re.finditer(rf"(?<![\w.,])(\d{{1,2}})\s*(?:{GAME_WORDS})\b", t):
         n = max(n, int(m.group(1)))
     # "lot" seul ne prouve pas qu'il y a un jeu (lot console + manette)
-    if n == 0 and re.search(r"\b(jeux?|games?|ludotheque|bundle)\b", t):
+    if n == 0 and re.search(rf"(?<!\w)({GAME_WORDS_ALONE}|ludotheque|bundle)\b", t):
         n = 1
     n = max(n, len(set(KNOWN_GAMES.findall(t))))
     return min(n, 20)
@@ -828,7 +1191,18 @@ def compute_score(deal: Deal, cfg: dict[str, Any]) -> Deal:
     return deal
 
 
-def filter_deals(raw: Iterable[Deal], cfg: dict[str, Any]) -> list[Deal]:
+def games_known(d: Deal, cfg: dict[str, Any], checked: dict[str, Any] | None) -> bool:
+    """Jeux d'après le texte de la recherche, ou d'après la description et les photos déjà
+    analysées (`checked`, voir GamesCheck). -> False si l'annonce est sans jeux et à écarter."""
+    strict = d.source in cfg.get("games_strict_sources", ["leboncoin", "ebay"])
+    hit = (checked or {}).get(listing_key(d.url)) if cfg.get("photo_check") and not strict else None
+    if hit:
+        d.games = max(d.games, _int(hit.get("jeux")))
+    judged = strict or bool(hit and hit.get("photos"))
+    return not (cfg["require_games"] and judged and d.games < cfg["min_games"])
+
+
+def filter_deals(raw: Iterable[Deal], cfg: dict[str, Any], checked: dict[str, Any] | None = None) -> list[Deal]:
     """Garde les vraies affaires, sans doublon, triées par score (meilleur d'abord)."""
     dropped: dict[str, int] = {}
 
@@ -837,7 +1211,6 @@ def filter_deals(raw: Iterable[Deal], cfg: dict[str, Any]) -> list[Deal]:
 
     # Filet de sécurité si Leboncoin élargit la zone : 5 km de marge (position = centre de commune).
     radius = float(cfg.get("radius_km") or 0) if cfg.get("_geo") else 0.0
-    strict_sources = cfg.get("games_strict_sources", ["leboncoin", "ebay"])
     uniq: dict[Any, Deal] = {}
     for d in raw:
         d.title = re.sub(r"\s+", " ", d.title).strip()
@@ -858,7 +1231,7 @@ def filter_deals(raw: Iterable[Deal], cfg: dict[str, Any]) -> list[Deal]:
 
         text = d.title + " " + d.description
         d.games, d.controllers, d.model = detect_games(text), detect_controllers(text), detect_model(text)
-        if cfg["require_games"] and d.source in strict_sources and d.games < cfg["min_games"]:
+        if not games_known(d, cfg, checked):
             drop("sans jeux")
             continue
         if cfg["require_controller"] and d.controllers < 2:
@@ -879,8 +1252,13 @@ def filter_deals(raw: Iterable[Deal], cfg: dict[str, Any]) -> list[Deal]:
 # =============================================================================
 #  6. Sources
 # =============================================================================
-# ---------- Leboncoin (API interne de l'app mobile, non officielle) ----------
+# ---------- Leboncoin (API interne non officielle : depuis le site dans le navigateur, ou de l'app mobile) ----------
 LBC_SEARCH_URL = "https://api.leboncoin.fr/finder/search"
+LBC_HOME = "https://www.leboncoin.fr/"
+# Le site web appelle la même API avec sa clé publique (relevé dans le navigateur le 18/11/2026).
+# Ses pages de recherche n'embarquent plus les descriptions (`body` vide dans __NEXT_DATA__) :
+# on interroge donc l'API depuis la page, qui les renvoie.
+LBC_WEB_HEADERS = {"api_key": "ba0c2dad52b3ec", "Content-Type": "application/json", "Accept": "application/json"}
 
 
 def _lbc_headers(cfg: dict[str, Any], store: StateStore) -> dict[str, str]:
@@ -953,12 +1331,20 @@ def _lbc_deal(ad: dict[str, Any], geo: dict[str, Any] | None) -> Deal:
     )
 
 
+def _lbc_client(cfg: dict[str, Any], store: StateStore) -> tuple[Client | Browser, dict[str, str]]:
+    """Navigateur (en-têtes du site web) ou mode "http" (identité de l'app mobile)."""
+    engine = browser_engine("leboncoin", cfg)
+    if engine == "http":
+        return Client("leboncoin", cfg, store, mobile=True), _lbc_headers(cfg, store)
+    return Browser("leboncoin", cfg, engine, LBC_HOME), dict(LBC_WEB_HEADERS)
+
+
 def fetch_leboncoin(cfg: dict[str, Any], store: StateStore) -> list[Deal]:
     deals: list[Deal] = []
-    client = Client("leboncoin", cfg, store, mobile=True)
-    headers = _lbc_headers(cfg, store)
+    client: Client | Browser | None = None
+    headers: dict[str, str] = {}
 
-    def on_rotate(_client: Client) -> None:
+    def on_rotate(_client: Client) -> None:  # mode "http" : nouvel appareil avec la nouvelle identité
         store.src("leboncoin").pop("device_id", None)
         headers.update(_lbc_headers(cfg, store))
 
@@ -966,9 +1352,17 @@ def fetch_leboncoin(cfg: dict[str, Any], store: StateStore) -> list[Deal]:
     geo = cfg.get("_geo")
     zone = _lbc_zone(cfg)
     try:
+        client, headers = _lbc_client(cfg, store)
+        print(f"  Leboncoin: {'navigateur ' + client.engine if isinstance(client, Browser) else 'API de l’app (HTTP)'}")
         for query in shuffled(cfg["queries"]["leboncoin"]):
             for cat in cfg["lbc_categories"]:
+                if STOP.is_set():
+                    break
+                if isinstance(client, Browser):  # comme un visiteur : la page de recherche, puis l'API
+                    client.request("GET", LBC_HOME + "recherche?" + urlencode({"category": cat, "text": query}))
                 for page in range(1, cfg["lbc_pages"] + 1):
+                    if STOP.is_set():
+                        break
                     payload: dict[str, Any] = {
                         "filters": {
                             "category": {"id": str(cat)},
@@ -1006,7 +1400,8 @@ def fetch_leboncoin(cfg: dict[str, Any], store: StateStore) -> list[Deal]:
     except SourceError as e:
         source_failed("leboncoin", e, store, cfg)
     finally:
-        client.close()
+        if client is not None:
+            client.close()
     return deals
 
 
@@ -1065,6 +1460,8 @@ def fetch_vinted(cfg: dict[str, Any], store: StateStore) -> list[Deal]:
         for query in shuffled(cfg["queries"]["vinted"]):
             headers["Referer"] = f"{base}/catalog?search_text={query.replace(' ', '+')}"
             for page in range(1, cfg["vinted_pages"] + 1):
+                if STOP.is_set():
+                    break
                 params = {
                     "search_text": query,
                     "price_from": int(cfg["min_price"]),
@@ -1194,15 +1591,71 @@ def fetch_ebay_api(cfg: dict[str, Any], token: str) -> list[Deal]:
     return deals
 
 
+EBAY_HOME = "https://www.ebay.fr/"
+
 # eBay glisse ce texte de lecteur d'écran dans le titre de chaque lien de résultat.
 A11Y_JUNK_RE = re.compile(
     r"\s*la page s['’]ouvre dans une nouvelle fen[êe]tre ou un nouvel onglet\s*", re.I
 )
+# Ligne vendeur d'une carte : « replayaa 96,9% positives (311) »
+EBAY_SELLER_RE = re.compile(r"^(\S+)\s+\d+(?:[.,]\d+)?\s*%\s*positi", re.I)
+# Ligne provenance d'une carte : « de Allemagne »
+EBAY_FROM_RE = re.compile(r"^de\s+([A-ZÀ-Ý][\w' -]{2,40})$")
 
 
-def _ebay_html_scrape(cfg: dict[str, Any], client: Client, deals: list[Deal]) -> None:
+def _ebay_card(li: Any) -> Deal | None:
+    """Une carte `li.s-card` de la recherche (mise en page eBay de 2025-2026)."""
+    item_id = str(li.get("data-listingid") or "")
+    title_el = li.select_one(".s-card__title, .s-item__title")
+    price_el = li.select_one(".s-card__price, .s-item__price")
+    if not (item_id.isdigit() and title_el and price_el):
+        return None
+    for junk in title_el.select(".clipped"):  # texte pour lecteur d'écran
+        junk.decompose()
+    title = re.sub(r"\s{2,}", " ", A11Y_JUNK_RE.sub(" ", title_el.get_text(" ", strip=True))).strip(" -–—|,")
+    title = re.sub(r"^nouvelle annonce\s*", "", title, flags=re.I)
+    price = parse_price(price_el.get_text(" ", strip=True))  # « 180,00 EUR à 250,00 EUR » -> le plus bas
+    if not title or not price or title.lower().startswith(("shop on ebay", "sponsoris")):
+        return None
+    ship, seller, origin = 0.0, "", ""
+    for row in (r.get_text(" ", strip=True) for r in li.select(".s-card__attribute-row")):
+        if row.startswith("+") and "livraison" in row.lower():  # « +9,99 EUR pour la livraison »
+            ship = parse_price(row) or 0.0
+        elif m := EBAY_SELLER_RE.match(row):
+            seller = m.group(1)
+        elif m := EBAY_FROM_RE.match(row):
+            origin = m.group(1)
+    sub = li.select_one(".s-card__subtitle, .s-item__subtitle")
+    return Deal(source="ebay", uid=item_id, title=title, price=price, shipping=ship,
+                url=f"https://www.ebay.fr/itm/{item_id}", location=origin,
+                description=sub.get_text(" ", strip=True) if sub else "", seller=seller)
+
+
+def _ebay_cards(page_html: str) -> tuple[list[Deal], bool]:
+    """Annonces d'une page de recherche eBay -> (annonces, fin des résultats exacts ?).
+
+    Les résultats sont les `li.s-card` de `ul.srp-results`. Un bandeau « Résultats
+    correspondant à moins de mots » les suit : après, ce sont des annonces qui ne contiennent
+    pas tous les mots (PS4, PS3...) puis des vendeurs étrangers, on s'arrête là.
+    """
     from bs4 import BeautifulSoup
 
+    river = BeautifulSoup(page_html, "lxml").select_one("ul.srp-results")
+    if river is None:
+        return [], True
+    deals: list[Deal] = []
+    for li in river.find_all("li", recursive=False):
+        classes = " ".join(li.get("class") or [])
+        if "srp-river-answer--REWRITE_START" in classes:
+            return deals, True
+        if "s-card" in classes or "s-item" in classes:
+            deal = _ebay_card(li)
+            if deal:
+                deals.append(deal)
+    return deals, False
+
+
+def _ebay_html_scrape(cfg: dict[str, Any], client: Client | Browser, deals: list[Deal]) -> None:
     search_url = "https://www.ebay.fr/sch/i.html"
     headers = {
         "Accept-Language": "fr-FR,fr;q=0.9",
@@ -1213,13 +1666,15 @@ def _ebay_html_scrape(cfg: dict[str, Any], client: Client, deals: list[Deal]) ->
         headers["User-Agent"] = cfg["user_agent"]
 
     # 1re visite : l'accueil pour les cookies, comme un visiteur. Cookies persistés : directement la recherche.
-    referer = "https://www.ebay.fr/"
+    referer = EBAY_HOME
     if not client.cookie("dp1"):
         client.request("GET", referer, headers=headers)
         polite_sleep(0.8, 2.0)
 
     for query in shuffled(cfg["queries"]["ebay"]):
         for page in range(1, cfg["ebay_pages"] + 1):
+            if STOP.is_set():
+                return
             params = {
                 "_nkw": query,
                 "_ipg": 120,
@@ -1238,37 +1693,11 @@ def _ebay_html_scrape(cfg: dict[str, Any], client: Client, deals: list[Deal]) ->
                 print(f"  [!] eBay HTML HTTP {r.status_code}", file=sys.stderr)
                 return
             referer = str(getattr(r, "url", "") or search_url)
-
-            for card in BeautifulSoup(r.text, "lxml").select("li.s-item, li.s-card, div.su-card-container"):
-                a = card.select_one("a.s-item__link, a.su-link, a.s-card__link")
-                title_el = card.select_one(
-                    ".s-item__title span[role=heading], .s-item__title, .s-card__title, .su-styled-text.primary"
-                )
-                price_el = card.select_one(".s-item__price, .s-card__price, .su-styled-text.primary.bold")
-                ship_el = card.select_one(".s-item__shipping, .s-card__shipping, .s-item__logisticsCost")
-                sub_el = card.select_one(".s-item__subtitle, .s-card__subtitle, .s-item__caption")
-                if not (a and title_el and price_el):
-                    continue
-                title = title_el.get_text(" ", strip=True)
-                title = re.sub(r"\s{2,}", " ", A11Y_JUNK_RE.sub(" ", title)).strip(" -–—|,")
-                if not title or title.lower().startswith(("nouvelle annonce", "sponsoris")):
-                    continue
-                price = parse_price(price_el.get_text(" ", strip=True))
-                if not price:
-                    continue
-                ship_txt = ship_el.get_text(" ", strip=True) if ship_el else ""
-                ship = 0.0 if re.search(r"gratuit|free", ship_txt, re.I) else (parse_price(ship_txt) or 0.0)
-                href = a.get("href") or ""
-                deals.append(Deal(
-                    source="ebay",
-                    uid=href.split("/itm/")[-1].split("?")[0] or href,
-                    title=title,
-                    price=price,
-                    shipping=ship,
-                    url=href,
-                    description=sub_el.get_text(" ", strip=True) if sub_el else "",
-                ))
+            found, last = _ebay_cards(r.text)
+            deals.extend(found)
             polite_sleep()
+            if last or not found:  # plus de résultat exact : la page suivante n'aurait que des approchants
+                break
 
 
 def fetch_ebay(cfg: dict[str, Any], store: StateStore) -> list[Deal]:
@@ -1276,10 +1705,13 @@ def fetch_ebay(cfg: dict[str, Any], store: StateStore) -> list[Deal]:
     if token:
         print("  eBay: API officielle Browse")
         return fetch_ebay_api(cfg, token)
-    print("  eBay: scraping HTML (renseigne EBAY_CLIENT_ID/SECRET pour l'API officielle)")
+    engine = browser_engine("ebay", cfg)
+    how = "scraping HTML" if engine == "http" else f"navigateur {engine}"
+    print(f"  eBay: {how} (renseigne EBAY_CLIENT_ID/SECRET pour l'API officielle)")
     deals: list[Deal] = []
-    client = Client("ebay", cfg, store)
+    client: Client | Browser | None = None
     try:
+        client = Client("ebay", cfg, store) if engine == "http" else Browser("ebay", cfg, engine, EBAY_HOME)
         _ebay_html_scrape(cfg, client, deals)
         store.ok("ebay")
     except SourceError as e:
@@ -1287,7 +1719,8 @@ def fetch_ebay(cfg: dict[str, Any], store: StateStore) -> list[Deal]:
         if e.blocked:
             print("      Renseigne EBAY_CLIENT_ID/SECRET pour utiliser l'API officielle.", file=sys.stderr)
     finally:
-        client.close()
+        if client is not None:
+            client.close()
     return deals
 
 
@@ -1295,7 +1728,7 @@ def fetch_ebay(cfg: dict[str, Any], store: StateStore) -> list[Deal]:
 #  7. CSV : lecture, fusion sans doublon, écriture
 # =============================================================================
 CSV_FIELDS = [
-    "vu_le", "source", "score", "prix", "livraison", "total", "jeux", "modele",
+    "vu_le", "source", "score", "prix", "livraison", "total", "jeux", "jeux_vus", "modele",
     "titre", "ville", "distance_km", "vendeur", "url", "statut", "motif", "verifie_le", "echecs",
     "en_ligne_le",
 ]
@@ -1623,6 +2056,32 @@ class Verdict:
     retry_after: float = 0.0
     final: bool = False     # « mort » sans appel (410, vendue) : retirée sans 2e verdict
     price: float = 0.0      # prix actuel lu sur l'annonce (0 = inconnu)
+    text: str = ""          # description de l'annonce (Leboncoin, Vinted)
+    photos: tuple[str, ...] = ()  # URL de ses photos, dans l'ordre de l'annonce
+
+
+def _vinted_details(body: bytes, item_id: str) -> tuple[str, tuple[str, ...]]:
+    """Description et photos (800 px) d'une page d'annonce Vinted. Dans les données embarquées,
+    la liste des photos suit l'état `"is_closed":…,"item_id":"<id>"` de l'annonce."""
+    photos: list[str] = []
+    m = _vinted_flag("is_closed", item_id).search(body)
+    if m:
+        seg = body[m.end():m.end() + 120_000].decode("utf-8", "replace").replace('\\"', '"')
+        k = seg.find('"photos":[')
+        if 0 <= k < 300:
+            try:
+                arr, _ = json.JSONDecoder().raw_decode(seg, k + len('"photos":'))
+                photos = [str(p["url"]) for p in arr
+                          if isinstance(p, dict) and str(p.get("url") or "").startswith("https://")]
+            except (ValueError, TypeError):
+                pass
+    m = re.search(rb'\\"description\\":\\"([^"]*?)\\",\\"is_expanded', body)
+    if m:
+        text = m.group(1).decode("utf-8", "replace")
+    else:  # description avec des guillemets : celle de l'en-tête de la page (début seulement)
+        m = re.search(rb'<meta name="description" content="([^"]*)"', body[:200_000])
+        text = html.unescape(m.group(1).decode("utf-8", "replace")) if m else ""
+    return re.sub(r"\\+[nrt]", " ", text).replace("\\", ""), tuple(photos)
 
 
 def _classify_link(source: str, code: int, title: str, body: str) -> tuple[str, str, bool]:
@@ -1657,20 +2116,37 @@ class LinkChecker:
     Leboncoin : API de l'annonce (JSON ~5 Ko avec son état et son prix). Vinted : page
     lue jusqu'à l'état « vendu ». eBay : début de la page. Sur 403/429 : attente puis
     nouvel essai, avec nouvelle identité sauf pour une simple limite de débit (429).
+    Leboncoin et eBay passent par le navigateur de la source (`browser`), comme la recherche.
     """
 
     def __init__(self, source: str, cfg: dict[str, Any], store: StateStore):
         self.source = source
         self.cfg = cfg
         self.store = store
-        self.client = Client(source, cfg, store, mobile=(source == "leboncoin"))
+        self.client = self._connect()
         self.headers = self._headers()
         self.slow = 1.0
         self.next_at = 0.0
 
+    def _connect(self) -> Client | Browser:
+        engine = browser_engine(self.source, self.cfg)
+        if engine != "http":
+            try:
+                return Browser(self.source, self.cfg, engine, LBC_HOME if self.source == "leboncoin" else EBAY_HOME)
+            except SourceError as e:
+                print(paint(f"     {self.source} : {e} -> vérification sans navigateur", "dim"))
+        return Client(self.source, self.cfg, self.store, mobile=(self.source == "leboncoin"))
+
+    def _get(self, url: str, xhr: bool = False) -> Any:
+        """GET dans le navigateur (`xhr` : fetch depuis la page) ou en HTTP (page lue en flux)."""
+        if isinstance(self.client, Browser):
+            return self.client.open(url, xhr=xhr, headers=self.headers)
+        return self.client.session.request("GET", url, headers=self.headers, timeout=self.cfg["timeout"],
+                                           allow_redirects=True, stream=not xhr)
+
     def _headers(self) -> dict[str, str]:
         if self.source == "leboncoin":
-            return _lbc_headers(self.cfg, self.store)
+            return dict(LBC_WEB_HEADERS) if isinstance(self.client, Browser) else _lbc_headers(self.cfg, self.store)
         headers = dict(VERIFY_HEADERS)
         if not _HAS_CURL:
             headers["User-Agent"] = self.cfg["user_agent"]
@@ -1686,9 +2162,9 @@ class LinkChecker:
         attempt = 0
         renewed = False
         while True:
-            wait = self.next_at - time.time()
-            if wait > 0:
-                time.sleep(wait)
+            pause(self.next_at - time.time())
+            if STOP.is_set():  # Ctrl+C : la ligne n'est pas touchée
+                return Verdict(ST_UNKNOWN, "arrêt demandé", network=True)
             verdict = self._probe(url)
             self.next_at = time.time() + random.uniform(float(lo), float(hi)) * self.slow
             if verdict.expired:
@@ -1701,10 +2177,10 @@ class LinkChecker:
                 return verdict
             attempt += 1
             self.slow = min(self.slow * 2, 8.0)
-            pause = verdict.retry_after or base * 2 ** (attempt - 1) + random.uniform(0, base / 2)
-            print(paint(f"     {self.source} : {verdict.motif} -> pause {pause:.0f}s puis nouvel essai"
+            wait = verdict.retry_after or base * 2 ** (attempt - 1) + random.uniform(0, base / 2)
+            print(paint(f"     {self.source} : {verdict.motif} -> pause {wait:.0f}s puis nouvel essai"
                         f" ({attempt}/{retries})", "dim"))
-            time.sleep(pause)
+            pause(wait)
             if verdict.code != 429:  # refus anti-bot : identité grillée, on en change
                 self.client.rotate()
                 if self.source == "leboncoin":
@@ -1724,8 +2200,7 @@ class LinkChecker:
             if m:
                 return self._probe_lbc(m.group(1))
         try:
-            r = self.client.session.request("GET", url, headers=self.headers, timeout=self.cfg["timeout"],
-                                            allow_redirects=True, stream=True)
+            r = self._get(url)
         except Exception as e:
             return Verdict(ST_UNKNOWN, f"réseau ({e.__class__.__name__})", network=True)
         try:
@@ -1738,8 +2213,7 @@ class LinkChecker:
 
     def _probe_lbc(self, list_id: str) -> Verdict:
         try:
-            r = self.client.session.request("GET", LBC_AD_API.format(id=list_id), headers=self.headers,
-                                            timeout=self.cfg["timeout"])
+            r = self._get(LBC_AD_API.format(id=list_id), xhr=True)
         except Exception as e:
             return Verdict(ST_UNKNOWN, f"réseau ({e.__class__.__name__})", network=True)
         code = int(getattr(r, "status_code", 0) or 0)
@@ -1758,7 +2232,9 @@ class LinkChecker:
             if isinstance(data, dict) and data.get("list_id"):
                 state = str(data.get("status") or "active").lower()
                 if state == "active":
-                    return Verdict(ST_OK, code=code, price=_lbc_price(data))
+                    images = data.get("images") if isinstance(data.get("images"), dict) else {}
+                    return Verdict(ST_OK, code=code, price=_lbc_price(data), text=str(data.get("body") or ""),
+                                   photos=tuple(str(u) for u in images.get("urls") or ()))
                 return Verdict(ST_DEAD, LBC_STATES.get(state, f"annonce {state}"), code=code,
                                final=state in LBC_FINAL_STATES)
         return Verdict(ST_UNKNOWN, f"HTTP {code} (réponse inattendue)", code=code)
@@ -1820,11 +2296,13 @@ class LinkChecker:
             return Verdict(ST_DEAD, "redirige vers une autre page", code=code)
         if item and closed:
             return Verdict(ST_DEAD, "vendu", code=code, final=True)
+        text, photos = _vinted_details(body, item.group(1)) if item else ("", ())
+        motif = ""
         if item and closed is None:
-            return Verdict(ST_OK, "page en ligne (état vendu non trouvé)", code=code)
-        if item and reserved:
-            return Verdict(ST_OK, "réservé", code=code)
-        return Verdict(ST_OK, code=code)
+            motif = "page en ligne (état vendu non trouvé)"
+        elif item and reserved:
+            motif = "réservé"
+        return Verdict(ST_OK, motif, code=code, text=text, photos=photos)
 
 
 def _confirmations(cfg: dict[str, Any]) -> int:
@@ -1862,14 +2340,164 @@ def _apply_verdict(row: dict[str, str], v: Verdict, when: str, cfg: dict[str, An
     # incertain : compteur gardé, un 5xx n'annule pas un « mort » déjà vu
 
 
+# ---------- Jeux : description + photos (OCR local) ----------
+GAMES_CACHE = "jeux_annonces"  # dans session_state.json : résultat par annonce, gardé 30 jours
+_OCR: Any = None               # moteur RapidOCR, chargé à la 1re annonce à analyser
+
+
+def ocr_engine() -> Any:
+    """RapidOCR (modèles ONNX, hors ligne, processeur) ; False s'il est absent ou bloqué."""
+    global _OCR
+    if _OCR is None:
+        try:
+            from rapidocr_onnxruntime import RapidOCR  # type: ignore
+
+            _OCR = RapidOCR()
+        except Exception as e:
+            cause = e.__cause__ or e
+            why = next((ln.strip() for ln in str(cause).splitlines() if ln.strip()), cause.__class__.__name__)
+            hint = (" Windows (Smart App Control) bloque une DLL trop récente : installe les versions"
+                    " de requirements.txt.") if "Application Control" in why else ""
+            print(f"  [!] Jeux sur les photos désactivés, OCR indisponible : {why[:120]}.{hint}"
+                  "  ->  pip install -r requirements.txt", file=sys.stderr)
+            _OCR = False
+    return _OCR
+
+
+def photo_games(lines: list[tuple[str, float]]) -> tuple[int, set[str]]:
+    """Jeux visibles sur une photo, d'après le texte qu'y lit l'OCR -> (nombre estimé, titres).
+
+    Un boîtier de jeu porte le bandeau « PS5 » (ou PS4), une pastille PEGI 12/16/18 et son
+    titre. La boîte de la console porte aussi le bandeau, une ou deux fois : seul ce qui
+    dépasse compte. Un bandeau isolé, sans pastille ni titre (écran d'accueil...), ne compte pas.
+    """
+    words = [(re.sub(r"[^a-z0-9$]", "", (t or "").lower()), c) for t, c in lines]
+    text = norm(" ".join(t or "" for t, _ in lines))
+    bands = sum(1 for w, c in words if c >= 0.5 and PHOTO_BAND_RE.fullmatch(w))
+    if PHOTO_BOX_RE.search(text):
+        bands -= 2
+    ratings = sum(1 for w, c in words if c >= 0.9 and w in PHOTO_RATINGS)
+    titles = {re.sub(r"\s+", " ", m.group(0)) for m in KNOWN_GAMES.finditer(text)}
+    n = max(ratings, len(titles))
+    if bands >= 2 or (bands >= 1 and n):
+        n = max(n, bands)
+    return min(n, 20), titles
+
+
+class GamesCheck:
+    """Jeux des annonces dont la recherche ne dit presque rien (Vinted : titre seul, hors
+    `games_strict_sources`). À la vérification du lien, la page est déjà là : on cherche les
+    jeux dans sa description, puis sur ses premières photos (OCR). Le résultat est gardé
+    (`GAMES_CACHE`) : une annonce n'est lue qu'une fois, et une annonce sans jeux retirée du
+    CSV n'y revient pas à la passe suivante.
+    """
+
+    def __init__(self, cfg: dict[str, Any], store: StateStore):
+        self.cfg = cfg
+        self.min = int(cfg.get("min_games") or 1)
+        self.strict = set(cfg.get("games_strict_sources", ["leboncoin", "ebay"]))
+        self.enabled = bool(cfg.get("require_games") and cfg.get("photo_check"))
+        cutoff = time.time() - 30 * 86400
+        old = store.data.get(GAMES_CACHE)
+        self.cache: dict[str, dict[str, Any]] = {
+            k: v for k, v in (old.items() if isinstance(old, dict) else ())
+            if isinstance(v, dict) and _ts(v.get("le")) >= cutoff
+        }
+        store.data[GAMES_CACHE] = self.cache
+        self.stats = {"analysees": 0, "avec_jeux": 0, "photos_lues": 0}
+
+    def _hit(self, row: dict[str, str]) -> dict[str, Any] | None:
+        if (row.get("source") or "") in self.strict:
+            return None
+        return self.cache.get(listing_key(row.get("url") or ""))
+
+    def annotate(self, rows: list[dict[str, str]]) -> None:
+        """Lignes déjà analysées (ou revenues dans le CSV) : jeux trouvés et leur origine ;
+        les autres : jeux du titre selon les règles actuelles."""
+        for row in rows:
+            if not self.enabled or (row.get("source") or "") in self.strict:
+                continue
+            hit = self._hit(row)
+            found = _int(hit.get("jeux")) if hit else detect_games(row.get("titre") or "")
+            row["jeux"] = str(max(_int(row.get("jeux")), found))
+            if hit:
+                row["jeux_vus"] = row.get("jeux_vus") or str(hit.get("vus") or "")
+
+    def pending(self, row: dict[str, str]) -> bool:
+        """À analyser : pas assez de jeux dans le titre (règles actuelles, pas la colonne `jeux`
+        écrite par une version plus ancienne), et jamais lue (ou photos illisibles il y a plus
+        de `verify_retry_hours`)."""
+        if not self.enabled or (row.get("source") or "") in self.strict:
+            return False
+        hit = self._hit(row)
+        if hit and (hit.get("photos") or _int(hit.get("jeux")) >= self.min
+                    or time.time() - _ts(hit.get("le")) < _hours(self.cfg, "verify_retry_hours")):
+            return False  # déjà jugée (photos lues, ou jeux trouvés dans le texte), ou relue il y a peu
+        if not hit and detect_games(row.get("titre") or "") >= self.min:
+            return False
+        return bool(ocr_engine())
+
+    def removable(self, row: dict[str, str]) -> bool:
+        """Description et photos lues, aucun jeu : la ligne quitte le CSV."""
+        hit = self._hit(row) if self.enabled else None
+        return bool(hit and hit.get("photos")) and max(_int(row.get("jeux")), _int(hit.get("jeux"))) < self.min
+
+    def _read_photo(self, client: Client, url: str) -> list[tuple[str, float]] | None:
+        try:
+            r = client.session.request("GET", url, timeout=self.cfg["timeout"])
+            if int(getattr(r, "status_code", 0) or 0) != 200 or not r.content:
+                return None
+            found, _ = ocr_engine()(r.content)
+            return [(str(x[1]), float(x[2])) for x in (found or [])]
+        except Exception:
+            return None
+
+    def run(self, row: dict[str, str], verdict: Verdict, client: Client) -> None:
+        in_text = detect_games(f"{row.get('titre') or ''} {verdict.text}")  # titre relu : règles à jour
+        best, titles, read = 0, set(), 0
+        if in_text < self.min:  # la description ne suffit pas : on regarde les photos
+            for url in verdict.photos[:max(1, int(self.cfg.get("photo_max_images") or 4))]:
+                time.sleep(random.uniform(0.2, 0.6))
+                lines = self._read_photo(client, url)
+                if lines is None:
+                    continue
+                read += 1
+                n, found = photo_games(lines)
+                best, titles = max(best, n), titles | found
+        games = max(in_text, best)
+        where = [w for w, n in (("titre/description", in_text), ("photos", best)) if n]
+        if games >= self.min:
+            seen = " + ".join(where)
+            seen += f" : {', '.join(sorted(titles))}" if titles else ""
+        else:
+            seen = f"aucun (description + {read} photo(s))"
+        self.cache[listing_key(row["url"])] = {"jeux": games, "vus": seen, "photos": read, "le": now_str()}
+        self.stats["analysees"] += 1
+        self.stats["avec_jeux"] += games >= self.min
+        self.stats["photos_lues"] += read
+        if games > _int(row.get("jeux")):  # plus de jeux : score recalculé comme à la recherche
+            text = (row.get("titre") or "") + " " + verdict.text
+            d = Deal(source=row.get("source") or "", uid="", title=row.get("titre") or "",
+                     price=parse_price(row.get("prix") or "") or 0.0, url=row["url"],
+                     shipping=parse_price(row.get("livraison") or "") or 0.0, games=games,
+                     controllers=detect_controllers(text), model=row.get("modele") or detect_model(text))
+            row["score"] = f"{compute_score(d, self.cfg).score:.1f}"
+        row["jeux"] = str(games)
+        row["jeux_vus"] = seen
+        if self.stats["analysees"] % 20 == 0:
+            print(paint(f"     jeux : {self.stats['analysees']} annonce(s) analysée(s)"
+                        f" ({self.stats['avec_jeux']} avec jeux)…", "dim"))
+
+
 def _hours(cfg: dict[str, Any], key: str) -> float:
     return max(0.0, float(cfg.get(key) or 0)) * 3600.0
 
 
 def _links_to_check(rows: list[dict[str, str]], cfg: dict[str, Any], store: StateStore,
-                    stats: dict[str, int]) -> list[dict[str, str]]:
-    """Lignes à vérifier cette passe : morts à confirmer d'abord, puis jamais vérifiées, puis
-    les plus anciennes ; sources alternées ; au plus `verify_max` (le reste à la passe suivante)."""
+                    stats: dict[str, int], games: GamesCheck | None = None) -> list[dict[str, str]]:
+    """Lignes à vérifier cette passe : morts à confirmer d'abord, puis jamais vérifiées ou aux
+    jeux à chercher (description + photos), puis les plus anciennes ; sources alternées ; au
+    plus `verify_max` (le reste à la passe suivante)."""
     ttl_default = _hours(cfg, "verify_ttl_hours")
     ttl_by_source = {src: max(0.0, float(h or 0)) * 3600.0
                      for src, h in (cfg.get("verify_ttl_hours_by_source") or {}).items()}
@@ -1885,9 +2513,10 @@ def _links_to_check(rows: list[dict[str, str]], cfg: dict[str, Any], store: Stat
         last = _ts(row.get("verifie_le"))
         statut = row.get("statut")
         wait = ttl_by_source.get(row.get("source") or "", ttl_default) if statut == ST_OK else recheck.get(statut, 0.0)
-        if not force and last and wait and now - last < wait:
+        to_read = games is not None and games.pending(row)
+        if not to_read and not force and last and wait and now - last < wait:
             continue
-        due.append((0 if statut == ST_DEAD else (1 if not last else 2), last, row))
+        due.append((0 if statut == ST_DEAD else (1 if not last or to_read else 2), last, row))
 
     def src_of(row: dict[str, str]) -> str:
         return row.get("source") or "?"
@@ -1927,82 +2556,108 @@ def _links_to_check(rows: list[dict[str, str]], cfg: dict[str, Any], store: Stat
 
 
 def verify_rows(
-    rows: list[dict[str, str]], cfg: dict[str, Any], store: StateStore | None = None
+    rows: list[dict[str, str]], cfg: dict[str, Any], store: StateStore | None = None,
+    games: GamesCheck | None = None,
 ) -> dict[str, int]:
-    """Vérifie les liens qui en ont besoin (statut / motif / verifie_le / echecs).
+    """Vérifie les liens qui en ont besoin (statut / motif / verifie_le / echecs), et cherche
+    les jeux (description + photos) des annonces en ligne qui en manquent (`games`).
 
     Seul un verdict franc modifie une ligne : un refus ou une erreur réseau ne dit rien de
     l'annonce, la ligne garde son statut et sera retentée plus tard.
     """
     stats = {ST_OK: 0, ST_DEAD: 0, ST_UNKNOWN: 0, "non_testes": 0, "reportes": 0, "interrompu": 0}
     store = store or StateStore(cfg["session_file"])
-    pending = _links_to_check(rows, cfg, store, stats)
+    pending = _links_to_check(rows, cfg, store, stats, games)
     if not pending:
         return stats
 
     later = f" ({len(pending)} cette passe, {stats['reportes']} à la suivante)" if stats["reportes"] else ""
-    print(f"  Vérification de {len(pending)} lien(s){later}…")
-    retries = max(0, int(cfg.get("verify_retries", 2)))
-    pause = _hours(cfg, "verify_retry_hours") or 3600.0
-    checkers: dict[str, LinkChecker] = {}
-    stopped: set[str] = set()
-    net_errors: dict[str, int] = {}
-    shown = 0
+    by_source: dict[str, list[dict[str, str]]] = {}
+    for row in pending:  # l'ordre de priorité est gardé dans chaque source
+        by_source.setdefault(row.get("source") or "?", []).append(row)
+    parallel = f", {len(by_source)} sources en parallèle" if len(by_source) > 1 else ""
+    print(f"  Vérification de {len(pending)} lien(s){later}{parallel}…")
+    shared = {"lock": threading.Lock(), "shown": 0}
     try:
-        for row in pending:
-            source = row.get("source") or "?"
-            if source in stopped:
-                stats["non_testes"] += 1
-                continue
-            if source not in checkers:
-                checkers[source] = LinkChecker(source, cfg, store)
-            verdict = checkers[source].check(row["url"])
-
-            if verdict.blocked:  # refusé malgré les nouveaux essais : on laisse la source tranquille
-                store.src(source)["verify_pause_until"] = time.time() + pause
-                stopped.add(source)
-                stats["non_testes"] += 1
-                print(paint(f"     {source} : {verdict.motif} malgré {retries} nouvel(s) essai(s) -> vérification"
-                            f" de {source} en pause {pause / 3600:.1f} h (lignes inchangées)", "dim"))
-                continue
-            if verdict.network:
-                n = net_errors[source] = net_errors.get(source, 0) + 1
-                stats["non_testes"] += 1
-                if n >= NET_ERRORS_MAX:
-                    stopped.add(source)
-                    print(paint(f"     {source} : {n} erreurs réseau d'affilée ({verdict.motif}) -> vérification"
-                                " arrêtée pour cette passe (lignes inchangées)", "dim"))
-                continue
-            net_errors[source] = 0
-
-            _apply_verdict(row, verdict, now_str(), cfg)
-            stats[verdict.status] += 1
-            if row["statut"] != ST_OK and shown < 12:
-                shown += 1
-                print(paint(f"     [{row['statut']}] {truncate(row.get('titre') or row['url'], 60)}"
-                            f" — {row['motif']}", "dim"))
+        run_parallel({src: (lambda src=src, todo=todo: _verify_source(src, todo, cfg, store, games, stats, shared))
+                      for src, todo in by_source.items()})
     except KeyboardInterrupt:
         stats["interrompu"] = 1
         print("\n  Vérification interrompue : les résultats déjà obtenus sont enregistrés.")
     finally:
-        for checker in checkers.values():
-            checker.close()
         store.save()
     return stats
 
 
-def prune_rows(rows: list[dict[str, str]], cfg: dict[str, Any]) -> tuple[list[dict[str, str]], dict[str, int], int]:
+def _verify_source(source: str, todo: list[dict[str, str]], cfg: dict[str, Any], store: StateStore,
+                   games: GamesCheck | None, stats: dict[str, int], shared: dict[str, Any]) -> None:
+    """Liens d'une source, dans son thread (son navigateur y est ouvert et fermé). Les autres
+    sources sont vérifiées en même temps ; chacune garde son propre rythme."""
+    retries = max(0, int(cfg.get("verify_retries", 2)))
+    hold = _hours(cfg, "verify_retry_hours") or 3600.0
+    lock = shared["lock"]
+
+    def note(key: str, n: int = 1, line: str = "") -> None:
+        with lock:
+            stats[key] += n
+            if line:
+                print(paint(line, "dim"))
+
+    checker: LinkChecker | None = None
+    net_errors = 0
+    try:
+        checker = LinkChecker(source, cfg, store)
+        for i, row in enumerate(todo):
+            if STOP.is_set():
+                break
+            verdict = checker.check(row["url"])
+            if verdict.blocked:  # refusé malgré les nouveaux essais : on laisse la source tranquille
+                store.src(source)["verify_pause_until"] = time.time() + hold
+                note("non_testes", len(todo) - i,
+                     f"     {source} : {verdict.motif} malgré {retries} nouvel(s) essai(s) -> vérification"
+                     f" de {source} en pause {hold / 3600:.1f} h (lignes inchangées)")
+                return
+            if verdict.network:
+                net_errors += 1
+                note("non_testes")
+                if net_errors >= NET_ERRORS_MAX and not STOP.is_set():
+                    note("non_testes", len(todo) - i - 1,
+                         f"     {source} : {net_errors} erreurs réseau d'affilée ({verdict.motif}) -> vérification"
+                         " arrêtée pour cette passe (lignes inchangées)")
+                    return
+                continue
+            net_errors = 0
+
+            _apply_verdict(row, verdict, now_str(), cfg)
+            note(verdict.status)
+            if games is not None and row["statut"] == ST_OK and games.pending(row):
+                games.run(row, verdict, checker.client)
+            if row["statut"] != ST_OK:
+                with lock:
+                    if shared["shown"] < 12:
+                        shared["shown"] += 1
+                        print(paint(f"     [{row['statut']}] {truncate(row.get('titre') or row['url'], 60)}"
+                                    f" — {row['motif']}", "dim"))
+    finally:
+        if checker is not None:
+            checker.close()
+
+
+def prune_rows(
+    rows: list[dict[str, str]], cfg: dict[str, Any], games: GamesCheck | None = None
+) -> tuple[list[dict[str, str]], dict[str, int], int]:
     """Retire les annonces finies -> (lignes gardées, retirées par motif, morts à confirmer).
 
     - morte confirmée (`verify_confirmations` verdicts, ou un seul sans appel) ;
     - hors budget (prix monté) ;
     - incertaine/morte et plus vue en ligne depuis `stale_days` (source qui refuse la
-      vérification, page illisible...). Une ligne « ok » est d'abord revérifiée, jamais retirée ici.
+      vérification, page illisible...). Une ligne « ok » est d'abord revérifiée, jamais retirée ici ;
+    - sans jeux d'après sa description et ses photos (`games`).
     """
     confirmations = _confirmations(cfg)
     stale_days = max(0.0, float(cfg.get("stale_days") or 0))
     oldest = time.time() - stale_days * 86400 if stale_days else 0.0
-    removed = {"mort": 0, ST_OVER: 0, "perime": 0}
+    removed = {"mort": 0, ST_OVER: 0, "perime": 0, "sans_jeux": 0}
     keep: list[dict[str, str]] = []
     pending_dead = 0
     for row in rows:
@@ -2013,6 +2668,8 @@ def prune_rows(rows: list[dict[str, str]], cfg: dict[str, Any]) -> tuple[list[di
             removed["mort"] += 1
         elif oldest and st in (ST_DEAD, ST_UNKNOWN) and 0 < last_online(row) < oldest:
             removed["perime"] += 1
+        elif games is not None and games.removable(row):
+            removed["sans_jeux"] += 1
         else:
             pending_dead += st == ST_DEAD
             keep.append(row)
@@ -2036,7 +2693,10 @@ def update_csv(
     puis réécriture du fichier d'un coup."""
     now = now_str()
     live = live or set()
+    store = store or StateStore(cfg["session_file"])
+    games = GamesCheck(cfg, store)
     rows, stats = merge_rows(load_csv_rows(path), deals, now, live)
+    games.annotate(rows)
 
     seen_live = 0
     if live:
@@ -2045,13 +2705,17 @@ def update_csv(
                 mark_live(row, now)
                 seen_live += 1
 
-    removed = {"mort": 0, ST_OVER: 0, "perime": 0}
+    removed = {"mort": 0, ST_OVER: 0, "perime": 0, "sans_jeux": 0}
     pending_dead = 0
     interrupted = False
     if rows and cfg.get("verify_links", True):
-        v = verify_rows(rows, cfg, store)
+        v = verify_rows(rows, cfg, store, games)
         interrupted = bool(v["interrompu"])
-        rows, removed, pending_dead = prune_rows(rows, cfg)
+        rows, removed, pending_dead = prune_rows(rows, cfg, games)
+        g = games.stats
+        if g["analysees"]:
+            print(f"  Jeux (description + photos) : {g['analysees']} annonce(s) lue(s), {g['photos_lues']}"
+                  f" photo(s) — {g['avec_jeux']} avec jeux, {g['analysees'] - g['avec_jeux']} sans")
         parts = _counts((seen_live, "{n} en ligne d'après la recherche"))
         if v[ST_OK] + v[ST_DEAD] + v[ST_UNKNOWN]:
             checked = [f"{v[ST_OK]} ok"] + _counts((v[ST_DEAD], "{n} mort(s)"), (v[ST_UNKNOWN], "{n} incertain(s)"))
@@ -2071,6 +2735,7 @@ def update_csv(
             (removed["mort"], "{n} morte(s)/vendue(s) retirée(s)"),
             (removed[ST_OVER], "{n} retirée(s) car le prix dépasse maintenant le budget"),
             (removed["perime"], "{n} retirée(s) car plus vue(s) en ligne depuis " + stale + " j"),
+            (removed["sans_jeux"], "{n} retirée(s) car sans jeux (description + photos)"),
             (pending_dead, "{n} mort(s) à confirmer"),
         )
         print(f"  CSV {path.name} : {len(rows)} ligne(s)" + (" — " + ", ".join(extra) if extra else ""))
@@ -2193,7 +2858,9 @@ def run_once(cfg: dict[str, Any], show_all: bool) -> tuple[list[Deal], int]:
                 cfg["sources"].get("vinted") or cfg["sources"].get("ebay")) else ""
             print(f"→ Zone : {geo['label']}, {search_radius_km(cfg):g} km autour — Leboncoin{national}")
 
-    raw: list[Deal] = []
+    # Chaque source dans son thread (Leboncoin et eBay dans leur fenêtre de navigateur) : elles
+    # tournent en même temps, chacune à son rythme.
+    jobs: dict[str, Callable[[], list[Deal]]] = {}
     for name, shown, fetch in shuffled(SOURCES):  # pas toujours le même ordre
         if not cfg["sources"].get(name):
             continue
@@ -2201,18 +2868,19 @@ def run_once(cfg: dict[str, Any], show_all: bool) -> tuple[list[Deal], int]:
         if left > 0 and not cfg.get("_ignore_cooldown"):
             print(f"→ {shown} : en pause encore {left / 60:.0f} min après un blocage (--ignore-cooldown pour forcer)")
             continue
-        print(f"→ {shown}")
-        try:
-            raw += fetch(cfg, store)
-        except Exception as e:  # une source cassée ne doit pas faire perdre les autres
-            print(f"  [!] {shown}: erreur inattendue: {e!r}", file=sys.stderr)
+        jobs[shown] = lambda fetch=fetch: fetch(cfg, store)
+    if jobs:
+        print(f"→ {', '.join(jobs)}" + (" (en parallèle)" if len(jobs) > 1 else ""))
+    found = run_parallel(jobs)
+    raw = [d for name in jobs for d in found.get(name) or []]
     store.save()
-    print(f"  {len(raw)} annonces brutes récupérées")
+    detail = " · ".join(f"{name} {len(found.get(name) or [])}" for name in jobs)
+    print(f"  {len(raw)} annonces brutes récupérées" + (f" ({detail})" if len(jobs) > 1 else ""))
 
     # Tout ce que les recherches renvoient est en ligne, filtré ou non : ces lignes du CSV
     # sont « vérifiées » sans ouvrir leur page.
     live = {k for k in (listing_key(d.url) for d in raw if d.url) if k}
-    deals = filter_deals(raw, cfg)
+    deals = filter_deals(raw, cfg, store.data.get(GAMES_CACHE))
     fresh: list[Deal] = []
     for d in deals:
         if show_all or d.key() not in seen:
@@ -2227,7 +2895,15 @@ def run_once(cfg: dict[str, Any], show_all: bool) -> tuple[list[Deal], int]:
     # Le CSV reçoit toutes les annonces de la passe (les déjà vues y sont rafraîchies, et une
     # annonce absente du CSV y revient), pas seulement les nouvelles du terminal.
     update_csv(Path(cfg["csv_file"]), deals, cfg, store, live=live)
-    return fresh, hidden
+    # Nouvelles annonces lues pendant la vérification (description + photos) : jeux mis à
+    # jour, et celles sans jeux ne sont pas affichées (elles ont aussi quitté le CSV).
+    checked = store.data.get(GAMES_CACHE)
+    kept = [d for d in fresh if games_known(d, cfg, checked)]
+    for d in kept:
+        compute_score(d, cfg)
+    if len(kept) < len(fresh):
+        print(f"  {len(fresh) - len(kept)} nouvelle(s) écartée(s) : sans jeux (description + photos)")
+    return sorted(kept, key=lambda x: (-x.score, x.total)), hidden
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -2251,6 +2927,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--all", action="store_true", help="afficher aussi les annonces déjà vues")
     p.add_argument("--watch", type=int, metavar="SEC", help="boucle toutes les N secondes")
     p.add_argument("--proxy", help="proxy HTTP(S)/SOCKS, ex: http://user:pass@hote:port (ou env PS5_PROXY)")
+    p.add_argument("--browser", metavar="MOTEUR",
+                   help="Leboncoin et eBay : playwright, selenium ou http (sans navigateur) ;"
+                        " par source : leboncoin=playwright,ebay=selenium (défaut : config)")
     p.add_argument("--ignore-cooldown", action="store_true",
                    help="interroger aussi les sources mises en pause après un blocage (déconseillé)")
     p.add_argument("--no-verify", action="store_true", help="ne pas vérifier les liens du CSV (écriture plus rapide)")
@@ -2289,6 +2968,16 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
     if args.location is not None:
         cfg["location"] = args.location
         cfg["location_coords"] = None  # la ville donnée en ligne de commande l'emporte
+    for part in (args.browser or "").split(","):  # "selenium" ou "leboncoin=playwright,ebay=http"
+        src, _, engine = part.strip().lower().rpartition("=")
+        if not engine:
+            continue
+        if engine not in (*BROWSER_ENGINES, "http") or (src and src not in BROWSER_SOURCES):
+            print(f"  [!] --browser {part.strip()} ignoré : moteur playwright/selenium/http,"
+                  f" source {'/'.join(BROWSER_SOURCES)}", file=sys.stderr)
+            continue
+        for name in ([src] if src else BROWSER_SOURCES):
+            cfg["browser"][name] = engine
     if args.sources:
         wanted = {s.strip().lower() for s in args.sources.split(",") if s.strip()}
         for k in cfg["sources"]:
